@@ -40,20 +40,90 @@ class RateLimiter(
     }
 }
 
-/**
- * The address a request came from. Behind a reverse proxy (the connection comes
- * from a private or loopback address) that is the last `X-Forwarded-For` entry,
- * which the proxy itself added; a client cannot forge it. A connection from a
- * public address is taken as it is, whatever the headers say.
- */
-internal fun clientAddress(remote: String, forwardedFor: String?): String {
-    val last = forwardedFor?.split(',')?.map { it.trim() }?.lastOrNull { it.isNotEmpty() }
-    if (last == null || !isProxyAddress(remote)) return remote
-    return last.take(64)
+/** An IP literal as an address, or null (never a DNS lookup). */
+private fun ipOf(text: String): InetAddress? {
+    val host = text.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
+    if (host.isEmpty() || !isIpLiteral(host)) return null
+    return runCatching { InetAddress.getByName(host) }.getOrNull()
 }
 
-private fun isProxyAddress(remote: String): Boolean {
-    if (!isIpLiteral(remote)) return false
-    val address = runCatching { InetAddress.getByName(remote) }.getOrNull() ?: return false
-    return !isPublicAddress(address)
+/**
+ * The reverse proxies whose `X-Forwarded-For` is believed (`HLESS_TRUSTED_PROXIES`):
+ * addresses and CIDR ranges, or `private` for every non-public address. Being on a
+ * private network does not make a peer a proxy: a LAN client, or Docker's own
+ * port forwarder, connects from a private address too and could otherwise pick
+ * the address it is counted under.
+ */
+class TrustedProxies private constructor(private val nets: List<Pair<ByteArray, Int>>, private val anyPrivate: Boolean) {
+    fun trusts(address: InetAddress): Boolean {
+        if (anyPrivate && !isPublicAddress(address)) return true
+        val bytes = address.address
+        return nets.any { (net, bits) -> net.size == bytes.size && prefixMatches(net, bytes, bits) }
+    }
+
+    fun trusts(address: String): Boolean = ipOf(address)?.let(::trusts) ?: false
+
+    companion object {
+        /** Loopback only: a proxy on the same host (or in the same container). */
+        val DEFAULT: TrustedProxies = parse(listOf("127.0.0.0/8", "::1"))
+
+        /** Parses `HLESS_TRUSTED_PROXIES`; throws on an entry that is not an address, a range or `private`. */
+        fun parse(entries: List<String>): TrustedProxies {
+            var anyPrivate = false
+            val nets = ArrayList<Pair<ByteArray, Int>>()
+            for (entry in entries.map { it.trim() }.filter { it.isNotEmpty() }) {
+                if (entry.equals("private", ignoreCase = true)) {
+                    anyPrivate = true
+                    continue
+                }
+                val address = ipOf(entry.substringBefore('/'))
+                    ?: throw IllegalArgumentException("not an IP address or range: '$entry'")
+                val max = address.address.size * 8
+                val bits = if ('/' in entry) entry.substringAfter('/').toIntOrNull() else max
+                require(bits != null && bits in 0..max) { "bad prefix length in '$entry'" }
+                nets += address.address to bits
+            }
+            return TrustedProxies(nets, anyPrivate)
+        }
+
+        private fun prefixMatches(net: ByteArray, address: ByteArray, bits: Int): Boolean {
+            val whole = bits / 8
+            for (i in 0 until whole) if (net[i] != address[i]) return false
+            val rest = bits % 8
+            if (rest == 0) return true
+            val mask = (0xFF shl (8 - rest)) and 0xFF
+            return (net[whole].toInt() and mask) == (address[whole].toInt() and mask)
+        }
+    }
 }
+
+/**
+ * The address a request came from, as the rate limiter counts it. When the
+ * connection comes from a [trusted] proxy, that is the right-most
+ * `X-Forwarded-For` entry that is not itself a trusted proxy (proxies append
+ * what they saw, so everything left of that is the client's to make up).
+ * Otherwise it is the connection's address, whatever the headers say. An IPv6
+ * address counts by its /64: one subscriber usually has a whole /64.
+ */
+internal fun clientAddress(remote: String, forwardedFor: String?, trusted: TrustedProxies = TrustedProxies.DEFAULT): String {
+    if (forwardedFor.isNullOrBlank() || !trusted.trusts(remote)) return bucketKey(remote)
+    val hops = forwardedFor.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    for (hop in hops.asReversed()) {
+        val address = ipOf(hop) ?: return bucketKey(remote)   // not an address: the header is not a proxy's
+        if (!trusted.trusts(address)) return bucketKey(address)
+    }
+    // Every hop is a proxy of ours: the left-most is as close to the client as it gets.
+    return hops.firstOrNull()?.let { bucketKey(it) } ?: bucketKey(remote)
+}
+
+private fun bucketKey(text: String): String = ipOf(text)?.let(::bucketKey) ?: text.take(64)
+
+private fun bucketKey(address: InetAddress): String {
+    val bytes = address.address
+    if (bytes.size != 16) return address.hostAddress
+    return bytes.copyOf(8).joinToString(":", postfix = "::/64") { "%02x".format(it) }
+}
+
+/** True when an untrusted peer sent `X-Forwarded-For` that a misconfigured proxy setup would want believed. */
+internal fun ignoredForwardedFor(remote: String, forwardedFor: String?, trusted: TrustedProxies): Boolean =
+    !forwardedFor.isNullOrBlank() && !trusted.trusts(remote) && ipOf(remote)?.let { !isPublicAddress(it) } == true

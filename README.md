@@ -131,7 +131,8 @@ configuration page overrides them per installed link.
 | `HLESS_SOLVER_CONCURRENCY` | `0` | Parallel solves (`0` is the solver's own limit). |
 | `HLESS_MEDIAFLOW_ENCRYPT` | `true` | Hand out MediaFlow's encrypted, expiring URLs (`/generate_url`, valid 12 h) instead of ones with the password in them. |
 | `HLESS_SHARED` | `false` | Several people use the server: the configuration page then shows no search statistics. See below. |
-| `HLESS_RATE_LIMIT` | `0`, shared: `30` | Stream requests per minute per address (catalogs and meta: ten times that); `0` is no limit. Behind a reverse proxy the address it adds to `X-Forwarded-For` counts. |
+| `HLESS_RATE_LIMIT` | `0`, shared: `30` | Stream requests per minute per address (catalogs and meta: ten times that); `0` is no limit. IPv6 addresses count per /64. |
+| `HLESS_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` says who the client is: addresses or CIDR ranges, comma-separated, or `private` for any private address. A request from anywhere else counts under the address it came from, whatever its headers say. |
 
 ## Hosting for several people
 
@@ -149,7 +150,11 @@ own addon link, not on the server. For a server that others use too:
   your MediaFlow, with your bandwidth; leave `HLESS_MEDIAFLOW_URL` unset if that
   is not what you want. People can enter their own MediaFlow on the configuration page.
 - Each address gets 30 stream requests a minute (`HLESS_RATE_LIMIT`); over that,
-  the list shows a "busy" row.
+  the list shows a "busy" row. Put hless behind a reverse proxy and list the
+  proxy's address in `HLESS_TRUSTED_PROXIES` (e.g. `172.18.0.0/16` for the Docker
+  network it shares with hless); the log says so when a proxy's header is ignored.
+  Without a proxy, Docker's own port forwarding can make every user appear under
+  one address, and then they share one limit.
 - Shared on purpose: title matches and provider statistics (one person's search
   makes the next one's faster), and a limit of 150 provider searches running at
   once, for everybody together.

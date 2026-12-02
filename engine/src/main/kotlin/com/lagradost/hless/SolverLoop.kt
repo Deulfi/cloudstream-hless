@@ -10,12 +10,13 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -61,14 +62,14 @@ private val COOKIE_NAME = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
  * [host] and are well-formed go in, in the order given, until the header is as long as it may be.
  * Null when nothing is left.
  */
-internal fun solutionCookieHeader(host: String, cookies: kotlinx.serialization.json.JsonArray, maxLength: Int = 3_800): String? {
+internal fun solutionCookieHeader(host: String, cookies: JsonArray, maxLength: Int = 3_800): String? {
     val parts = ArrayList<String>()
     var length = 0
     for (cookie in cookies) {
-        val c = cookie as? kotlinx.serialization.json.JsonObject ?: continue
-        val name = c["name"]?.jsonPrimitive?.contentOrNull ?: continue
-        val value = c["value"]?.jsonPrimitive?.contentOrNull ?: continue
-        val domain = c["domain"]?.jsonPrimitive?.contentOrNull?.trimStart('.')?.lowercase()
+        val c = cookie as? JsonObject ?: continue
+        val name = c.text("name") ?: continue
+        val value = c.text("value") ?: continue
+        val domain = c.text("domain")?.trimStart('.')?.lowercase()
         val h = host.lowercase()
         if (!domain.isNullOrEmpty() && h != domain && !h.endsWith(".$domain")) continue
         if (!COOKIE_NAME.matches(name) || value.any { it.code !in 32..126 || it == ';' }) continue
@@ -78,6 +79,29 @@ internal fun solutionCookieHeader(host: String, cookies: kotlinx.serialization.j
         length += part.length + 2
     }
     return parts.joinToString("; ").ifEmpty { null }
+}
+
+/** A plain field as text, or null when it is missing, null, an object or a list (a solver may answer in any shape). */
+private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.contentOrNull
+
+/** What a solver's `/v1` answer says. */
+internal sealed class SolverAnswer {
+    object Unreadable : SolverAnswer()
+    class Refused(val why: String) : SolverAnswer()
+    class Solved(val cookieHeader: String, val userAgent: String?) : SolverAnswer()
+}
+
+/**
+ * Reads a FlareSolverr-style answer. Never throws: a field of the wrong type counts
+ * as missing, so a solver that answers in another shape is a refusal, not a crash.
+ */
+internal fun readSolverAnswer(host: String, body: String): SolverAnswer {
+    val root = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return SolverAnswer.Unreadable
+    if (root.text("status") != "ok") return SolverAnswer.Refused("message=${root.text("message")}")
+    val solution = root["solution"] as? JsonObject
+    val cookieHeader = (solution?.get("cookies") as? JsonArray)?.let { solutionCookieHeader(host, it) }
+        ?: return SolverAnswer.Refused("no cookies in solution")
+    return SolverAnswer.Solved(cookieHeader, solution?.text("userAgent"))
 }
 
 /**
@@ -120,8 +144,7 @@ class SolverLoop(
         val workers = withContext(Dispatchers.IO) {
             runCatching {
                 http.newCall(Request.Builder().url("$solverUrl/health").build()).execute().use { response ->
-                    Json.parseToJsonElement(response.body?.string().orEmpty())
-                        .jsonObject["workers"]?.jsonPrimitive?.intOrNull
+                    (Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject["workers"] as? JsonPrimitive)?.intOrNull
                 }
             }.getOrNull()
         }
@@ -171,7 +194,15 @@ class SolverLoop(
             put("maxTimeout", timeoutMs)
             if (task.userAgent != null) put("userAgent", task.userAgent)
         }
-        val solved = withContext(Dispatchers.IO) { requestSolution(task, host, body.toString()) }
+        val solved = try {
+            withContext(Dispatchers.IO) { requestSolution(task, host, body.toString()) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Whatever went wrong, the engine must be told: it keeps the request waiting otherwise.
+            println("hless: solve.failed host=$host: ${e.javaClass.simpleName}")
+            SolveOutcome.UNAVAILABLE
+        }
         if (solved == SolveOutcome.SOLVED) {
             cooldown.solved(host)
             BlockedHosts.unblock(host)
@@ -217,23 +248,20 @@ class SolverLoop(
             return SolveOutcome.UNAVAILABLE
         }
         val text = response.use { it.body?.string().orEmpty() to it.code }
-        val root = runCatching { Json.parseToJsonElement(text.first) }.getOrNull()?.jsonObject
-        if (root == null) {
-            println("hless: solve.failed host=$host bad solver response (HTTP ${text.second})")
-            return SolveOutcome.UNAVAILABLE
+        val answer = when (val parsed = readSolverAnswer(host, text.first)) {
+            is SolverAnswer.Unreadable -> {
+                println("hless: solve.failed host=$host bad solver response (HTTP ${text.second})")
+                return SolveOutcome.UNAVAILABLE
+            }
+            is SolverAnswer.Refused -> {
+                println("hless: solve.failed host=$host ${parsed.why}")
+                return SolveOutcome.REFUSED
+            }
+            is SolverAnswer.Solved -> parsed
         }
-        if (root["status"]?.jsonPrimitive?.contentOrNull != "ok") {
-            println("hless: solve.failed host=$host message=${root["message"]?.jsonPrimitive?.contentOrNull}")
-            return SolveOutcome.REFUSED
-        }
-        val solution = root["solution"]?.jsonObject
-        val cookieHeader = solution?.get("cookies")?.jsonArray?.let { solutionCookieHeader(host, it) }
-        if (cookieHeader.isNullOrEmpty()) {
-            println("hless: solve.failed host=$host no cookies in solution")
-            return SolveOutcome.REFUSED
-        }
+        val cookieHeader = answer.cookieHeader
         val sentAgent = task.userAgent
-        val solvedAgent = solution?.get("userAgent")?.jsonPrimitive?.contentOrNull
+        val solvedAgent = answer.userAgent
         if (sentAgent != null && solvedAgent != null && solvedAgent != sentAgent) {
             println("hless: solve.warn host=$host the solver used another user agent than the engine asked for")
         }

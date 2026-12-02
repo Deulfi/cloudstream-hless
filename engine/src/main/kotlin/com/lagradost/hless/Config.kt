@@ -40,6 +40,7 @@ class ConfigValues(env: Map<String, String>) {
     val shared: Boolean
     val mediaflowEncrypt: Boolean
     val rateLimit: Int
+    val trustedProxies: TrustedProxies
 
     init {
         port = intVar(env, "HLESS_PORT", 7000)
@@ -79,6 +80,13 @@ class ConfigValues(env: Map<String, String>) {
         mediaflowEncrypt = boolVar(env, "HLESS_MEDIAFLOW_ENCRYPT", true)
         // Stream requests per minute per address; 0 = no limit. A shared server gets one by default.
         rateLimit = intVar(env, "HLESS_RATE_LIMIT", if (shared) 30 else 0).coerceAtLeast(0)
+        trustedProxies = raw(env, "HLESS_TRUSTED_PROXIES")?.let { value ->
+            try {
+                TrustedProxies.parse(value.split(","))
+            } catch (e: IllegalArgumentException) {
+                error("HLESS_TRUSTED_PROXIES: ${e.message}")
+            }
+        } ?: TrustedProxies.DEFAULT
     }
 
     private fun boolVar(env: Map<String, String>, name: String, default: Boolean): Boolean {
@@ -163,4 +171,5 @@ object Config {
     val shared: Boolean get() = values.shared
     val mediaflowEncrypt: Boolean get() = values.mediaflowEncrypt
     val rateLimit: Int get() = values.rateLimit
+    val trustedProxies: TrustedProxies get() = values.trustedProxies
 }

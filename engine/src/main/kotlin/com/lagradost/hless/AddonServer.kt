@@ -55,7 +55,7 @@ interface StreamService {
  */
 class ServerInfo(val mediaflow: Boolean = false, val publicUrl: String? = null, val shared: Boolean = false)
 
-const val ADDON_VERSION: String = "0.3.3"
+const val ADDON_VERSION: String = "0.3.4"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
@@ -75,6 +75,8 @@ fun Application.addonModule(
     stats: ProviderStats = ProviderStats(),
     /** Stream requests per minute per client address (catalog and meta: ten times that); 0 = no limit. */
     rateLimit: Int = 0,
+    /** The reverse proxies whose X-Forwarded-For says who the client is (`HLESS_TRUSTED_PROXIES`). */
+    trustedProxies: TrustedProxies = TrustedProxies.DEFAULT,
 ) {
     install(ContentNegotiation) { json(addonJson) }
     intercept(ApplicationCallPipeline.Plugins) {
@@ -113,23 +115,23 @@ fun Application.addonModule(
             get("/stream/{type}/{id}.json") {
                 val settings = call.settings(defaults)
                 val configureUrl = call.origin(server.publicUrl) + prefix + call.cfgSegment() + "/configure"
-                if (!streamLimit.allow(call.clientAddress())) return@get call.tooMany(settings.display.label, configureUrl)
+                if (!streamLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany(settings.display.label, configureUrl)
                 call.streamRoute(service, settings, configureUrl)
             }
             get("/catalog/{type}/{id}.json") {
-                if (!browseLimit.allow(call.clientAddress())) return@get call.tooMany()
+                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
                 call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"])
             }
             get("/catalog/{type}/{id}/search={q}.json") {
-                if (!browseLimit.allow(call.clientAddress())) return@get call.tooMany()
+                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
                 call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
             }
             get("/catalog/{type}/{id}/skip={n}.json") {
-                if (!browseLimit.allow(call.clientAddress())) return@get call.tooMany()
+                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
                 call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
             }
             get("/meta/{type}/{id}.json") {
-                if (!browseLimit.allow(call.clientAddress())) return@get call.tooMany()
+                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
                 call.metaRoute(client, type = call.parameters["type"], id = call.parameters["id"])
             }
             get("/configure") { call.configureRoute() }
@@ -182,8 +184,17 @@ fun Application.addonModule(
     }
 }
 
-private fun ApplicationCall.clientAddress(): String =
-    clientAddress(request.local.remoteAddress, request.headers["X-Forwarded-For"])
+private fun ApplicationCall.clientAddress(trusted: TrustedProxies): String {
+    val remote = request.local.remoteAddress
+    val forwardedFor = request.headers["X-Forwarded-For"]
+    if (ignoredForwardedFor(remote, forwardedFor, trusted)) {
+        RateLimitedLog.log(
+            "xff-ignored",
+            "hless: X-Forwarded-For from $remote ignored; if that is your reverse proxy, add it to HLESS_TRUSTED_PROXIES",
+        )
+    }
+    return clientAddress(remote, forwardedFor, trusted)
+}
 
 /**
  * Over the limit. A stream list gets a row that says so (Stremio shows an error
@@ -444,6 +455,7 @@ fun startAddonServer(service: StreamService, client: EngineClient) {
             defaults = Settings.fromConfig(),
             server = ServerInfo(mediaflow = MediaFlow.configured(), publicUrl = Config.publicUrl, shared = Config.shared),
             rateLimit = Config.rateLimit,
+            trustedProxies = Config.trustedProxies,
             healthy = {
                 runCatching { client.health().extensions.phase in setOf("ready", "safe_mode") }.getOrDefault(false)
             },

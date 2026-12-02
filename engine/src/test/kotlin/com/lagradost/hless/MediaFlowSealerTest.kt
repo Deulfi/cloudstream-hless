@@ -58,6 +58,29 @@ class MediaFlowSealerTest {
     }
 
     @Test
+    fun `a base written in another form than OkHttp writes it still matches`() = runBlocking {
+        for (written in listOf("https://MF.Example", "https://mf.example:443", "HTTPS://mf.example")) {
+            val sent = ArrayList<String>()
+            val sealer = MediaFlowSealer(written, "pw", shared = true, post = { _, json ->
+                sent += json
+                """{"url":"$base/_token_x/proxy/stream"}"""
+            })
+            val plain = MediaFlow.wrap(written, "pw", link("https://cdn.example/a.mp4"))
+            assertEquals("$base/_token_x/proxy/stream", sealer.sealAll(listOf(stream(plain))).single().url, written)
+            assertEquals("/proxy/stream", Json.parseToJsonElement(sent.single()).jsonObject["endpoint"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `a shared server never hands out the password, even for a link it cannot seal`() = runBlocking {
+        val sealer = MediaFlowSealer("https://MF.Example/sub", "pw", shared = true, post = { _, _ -> error("not asked") })
+        // the password is there, but under another address: no endpoint, so no sealing, and no password either
+        val elsewhere = MediaFlow.wrap("https://other.example", "pw", link("https://cdn.example/a.mp4"))
+        val out = sealer.sealAll(listOf(stream(elsewhere)))
+        assertEquals("https://cdn.example/a.mp4", out.single().url)
+    }
+
+    @Test
     fun `when sealing fails a private server keeps the plain url`() = runBlocking {
         val sealer = MediaFlowSealer(base, "pw", shared = false, post = { _, _ -> null })
         val plain = MediaFlow.wrap(base, "pw", link("https://cdn.example/a.mp4"))

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -39,6 +40,11 @@ class MediaFlowSealer(
 ) {
     private class Entry(val url: String, val at: Long)
 
+    // The links come from MediaFlow.wrap, which builds them with OkHttp: compare parsed URLs,
+    // not strings, or a base written differently (upper case, :443) would never match.
+    private val baseUrl: HttpUrl? = base.toHttpUrlOrNull()
+    private val basePath: String = baseUrl?.encodedPath?.trimEnd('/').orEmpty()
+
     private val cache = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>): Boolean = size > maxEntries
     }
@@ -48,7 +54,7 @@ class MediaFlowSealer(
         streams.map { stream ->
             async<StremioStream?> {
                 val url = stream.url
-                if (url == null || !isOurs(url)) return@async stream
+                if (url == null || !carriesPassword(url)) return@async stream
                 val sealed = withTimeoutOrNull(budgetMs) { seal(url) }
                 when {
                     sealed != null -> stream.copy(url = sealed)
@@ -59,7 +65,18 @@ class MediaFlowSealer(
         }.awaitAll().filterNotNull()
     }
 
-    private fun isOurs(url: String): Boolean = url.startsWith("$base/proxy/") && url.contains("api_password=")
+    /** True for any link that would hand this MediaFlow's password to the player, whatever its spelling. */
+    private fun carriesPassword(url: String): Boolean =
+        url.toHttpUrlOrNull()?.queryParameterValues("api_password")?.contains(password) == true
+
+    /** The MediaFlow endpoint (`/proxy/…`) of a link to this MediaFlow, or null when it points elsewhere. */
+    private fun endpointOf(url: HttpUrl): String? {
+        val b = baseUrl ?: return null
+        if (url.scheme != b.scheme || url.host != b.host || url.port != b.port) return null
+        val path = url.encodedPath
+        if (!path.startsWith("$basePath/proxy/")) return null
+        return path.removePrefix(basePath)
+    }
 
     /** The sealed URL for one plain MediaFlow URL, or null when MediaFlow did not make one. */
     internal suspend fun seal(plain: String): String? {
@@ -67,7 +84,7 @@ class MediaFlowSealer(
         synchronized(cache) { cache[plain] }?.let { if (now - it.at < expirationSec * 1000 / 2) return it.url }
         val parsed = plain.toHttpUrlOrNull() ?: return null
         val destination = parsed.queryParameter("d") ?: return null
-        val endpoint = plain.substring(base.length).substringBefore('?')
+        val endpoint = endpointOf(parsed) ?: return null
         val body = buildJsonObject {
             put("mediaflow_proxy_url", base)
             put("endpoint", endpoint)
