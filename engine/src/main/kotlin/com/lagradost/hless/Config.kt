@@ -41,6 +41,10 @@ class ConfigValues(env: Map<String, String>) {
     val mediaflowEncrypt: Boolean
     val rateLimit: Int
     val trustedProxies: TrustedProxies
+    /** Extensions may reach loopback, LAN and other non-public addresses (a provider for a server at home). */
+    val extensionsLan: Boolean
+    /** The engine updates installed extensions by itself; off keeps the versions installed. */
+    val extensionUpdates: Boolean
 
     init {
         port = intVar(env, "HLESS_PORT", 7000)
@@ -87,6 +91,21 @@ class ConfigValues(env: Map<String, String>) {
                 error("HLESS_TRUSTED_PROXIES: ${e.message}")
             }
         } ?: TrustedProxies.DEFAULT
+        extensionsLan = boolVar(env, "HLESS_EXTENSIONS_LAN", false)
+        extensionUpdates = boolVar(env, "HLESS_EXTENSION_UPDATES", true)
+    }
+
+    /**
+     * Settings that work but put something at risk on a shared server; logged at startup.
+     * Never refused: a server that ran yesterday must still start today.
+     */
+    fun warnings(): List<String> = buildList {
+        if (shared && mediaflowUrl != null && mediaflowPassword != null && !mediaflowEncrypt) {
+            add("HLESS_SHARED is on and HLESS_MEDIAFLOW_ENCRYPT is off: every player gets your MediaFlow password in its stream URLs")
+        }
+        if (shared && secret == null) {
+            add("HLESS_SHARED is on and HLESS_SECRET is not set: anyone who finds this server can use it")
+        }
     }
 
     private fun boolVar(env: Map<String, String>, name: String, default: Boolean): Boolean {
@@ -172,4 +191,7 @@ object Config {
     val mediaflowEncrypt: Boolean get() = values.mediaflowEncrypt
     val rateLimit: Int get() = values.rateLimit
     val trustedProxies: TrustedProxies get() = values.trustedProxies
+    val extensionsLan: Boolean get() = values.extensionsLan
+    val extensionUpdates: Boolean get() = values.extensionUpdates
+    fun warnings(): List<String> = values.warnings()
 }

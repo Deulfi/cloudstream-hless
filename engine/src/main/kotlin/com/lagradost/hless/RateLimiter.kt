@@ -56,7 +56,7 @@ private fun ipOf(text: String): InetAddress? {
  */
 class TrustedProxies private constructor(private val nets: List<Pair<ByteArray, Int>>, private val anyPrivate: Boolean) {
     fun trusts(address: InetAddress): Boolean {
-        if (anyPrivate && !isPublicAddress(address)) return true
+        if (anyPrivate && isPrivateNetwork(address)) return true
         val bytes = address.address
         return nets.any { (net, bits) -> net.size == bytes.size && prefixMatches(net, bytes, bits) }
     }
@@ -126,4 +126,27 @@ private fun bucketKey(address: InetAddress): String {
 
 /** True when an untrusted peer sent `X-Forwarded-For` that a misconfigured proxy setup would want believed. */
 internal fun ignoredForwardedFor(remote: String, forwardedFor: String?, trusted: TrustedProxies): Boolean =
-    !forwardedFor.isNullOrBlank() && !trusted.trusts(remote) && ipOf(remote)?.let { !isPublicAddress(it) } == true
+    !forwardedFor.isNullOrBlank() && !trusted.trusts(remote) && ipOf(remote)?.let(::isPrivateNetwork) == true
+
+/**
+ * Loopback, unspecified, link-local, private (10/8, 172.16/12, 192.168/16),
+ * shared (100.64/10), reserved (0/8, 240/4), IPv6 unique-local and multicast:
+ * where a proxy of this server can sit. Narrower than [isPublicAddress]'s
+ * outbound rule, which also refuses documentation and special-use ranges that
+ * no proxy of ours connects from.
+ */
+internal fun isPrivateNetwork(address: InetAddress): Boolean {
+    if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+        address.isSiteLocalAddress || address.isMulticastAddress
+    ) return true
+    val b = address.address
+    if (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC) return true
+    if (b.size == 4) {
+        val first = b[0].toInt() and 0xFF
+        val second = b[1].toInt() and 0xFF
+        if (first == 0) return true
+        if (first == 100 && (second and 0xC0) == 0x40) return true
+        if (first >= 240) return true
+    }
+    return false
+}

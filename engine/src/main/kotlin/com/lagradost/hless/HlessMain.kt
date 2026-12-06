@@ -9,6 +9,10 @@ import java.security.SecureRandom
 
 fun main() {
     System.setProperty("java.awt.headless", "true")
+    for (warning in Config.warnings()) println("hless: WARNING: $warning")
+    // Extensions run in this process, without the worker sandbox and its egress proxy: keep their
+    // traffic (and that of the pages they follow) off loopback and the LAN unless told otherwise.
+    com.lagradost.macos.network.PublicEgress.enabled = !Config.extensionsLan
     // The engine is started in-process with its own bearer token, handed over
     // via argv (SEC-02 warns but accepts; stdin is for external supervisors).
     val token = ByteArray(32)

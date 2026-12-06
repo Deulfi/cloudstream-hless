@@ -118,6 +118,11 @@ object NetworkSetup {
             connectionPool(connectionPool)
             cache(cache)
             dns?.let { dns(it) }
+            // Extensions in-process (no worker sandbox): public addresses only.
+            if (com.lagradost.macos.network.PublicEgress.enabled) {
+                dns(com.lagradost.macos.network.PublicEgress.dns(dns ?: okhttp3.Dns.SYSTEM))
+                addNetworkInterceptor(com.lagradost.macos.network.PublicEgress.interceptor)
+            }
             // Order: challenge handling wraps transport retries, so a request
             // retried after a reset still gets its clearance cookies.
             addInterceptor(SolveInterceptor())

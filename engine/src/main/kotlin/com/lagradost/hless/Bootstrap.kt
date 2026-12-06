@@ -8,13 +8,14 @@ import kotlinx.coroutines.delay
  * the container needs no manual API calls. One repository failing must not
  * stop the others; nothing is ever uninstalled here.
  */
-suspend fun bootstrap(client: EngineClient) {
+suspend fun bootstrap(client: EngineClient, autoUpdate: Boolean = Config.extensionUpdates) {
     // Installed extensions only get their fixes when the engine updates them itself
-    // (on every repository sync, and every 6 hours); it ships with that off.
+    // (on every repository sync, and every 6 hours); it ships with that off. Set every
+    // start, so turning HLESS_EXTENSION_UPDATES off also stops updates turned on before.
     try {
-        client.setAutoUpdate(true)
+        client.setAutoUpdate(autoUpdate)
     } catch (e: Exception) {
-        println("hless: could not turn on extension updates: ${e.javaClass.simpleName}")
+        println("hless: could not set extension updates: ${e.javaClass.simpleName}")
     }
     if (Config.repos.isEmpty()) {
         println("hless: no repositories configured")

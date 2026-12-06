@@ -13,27 +13,14 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
- * True for an address that a provider may legitimately point a stream at.
- * Loopback, unspecified, link-local, private (10/8, 172.16/12, 192.168/16),
- * shared address space (100.64/10), reserved (0/8, 240/4), IPv6 unique-local
- * (fc00::/7) and multicast are not: a provider is third-party code, and the
- * addon must not become a way to make requests into the LAN (5b).
+ * True for an address that a provider may legitimately point a stream at: the
+ * engine's own rule (ordinary public IPv4, global unicast IPv6). Loopback,
+ * private, link-local, shared (100.64/10), reserved and documentation ranges are
+ * not, and neither are the IPv6 forms that can carry an IPv4 address inside
+ * (`::127.0.0.1`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`): a provider is
+ * third-party code, and the addon must not become a way into the LAN (5b).
  */
-fun isPublicAddress(address: InetAddress): Boolean {
-    if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
-        address.isSiteLocalAddress || address.isMulticastAddress
-    ) return false
-    val b = address.address
-    if (b.size == 16 && (b[0].toInt() and 0xFE) == 0xFC) return false
-    if (b.size == 4) {
-        val first = b[0].toInt() and 0xFF
-        val second = b[1].toInt() and 0xFF
-        if (first == 0) return false
-        if (first == 100 && (second and 0xC0) == 0x40) return false
-        if (first >= 240) return false
-    }
-    return true
-}
+fun isPublicAddress(address: InetAddress): Boolean = com.lagradost.macos.RepositoryTransport.isPublicAddress(address)
 
 private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
@@ -73,6 +60,12 @@ fun sanitizeProbeHeaders(headers: Map<String, String>): Map<String, String> {
     }
     return out
 }
+
+private val CREDENTIAL_HEADERS = setOf("authorization", "cookie")
+
+/** [headers] without the ones that identify the person or the session at the link's own site. */
+internal fun withoutCredentials(headers: Map<String, String>): Map<String, String> =
+    headers.filterKeys { it.lowercase() !in CREDENTIAL_HEADERS }
 
 /** Remembers how far a call got, so a timeout can say where it stood still (DNS, connect, TLS, waiting for headers). */
 internal class CallProgress : okhttp3.EventListener() {
@@ -144,7 +137,8 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         val callClient = client.newBuilder().eventListener(progress).build()
         try {
             var current: HttpUrl = url.toHttpUrlOrNull() ?: return@withContext null
-            val sent = sanitizeProbeHeaders(headers)
+            val origin = current
+            var sent = sanitizeProbeHeaders(headers)
             repeat(MAX_REDIRECTS + 1) {
                 if (current.scheme != "http" && current.scheme != "https") return@withContext null
                 if (!allowPrivate && isIpLiteral(current.host) && !isPublicAddress(InetAddress.getByName(current.host))) {
@@ -158,6 +152,8 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
                     val location = response.header("Location")
                     if (response.code in REDIRECTS && location != null) {
                         current = current.resolve(location) ?: return@withContext null
+                        // The link's credentials are for its own site: a redirect elsewhere does not get them.
+                        if (!sameOrigin(origin, current)) sent = withoutCredentials(sent)
                         return@use
                     }
                     val body = if (method == "HEAD") ByteArray(0) else response.body?.byteStream()?.readNBytes(maxBytes) ?: ByteArray(0)
@@ -178,6 +174,7 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
     }
 
     private companion object {
+        fun sameOrigin(a: HttpUrl, b: HttpUrl) = a.scheme == b.scheme && a.host == b.host && a.port == b.port
         const val MAX_REDIRECTS = 3
         const val DEFAULT_AGENT = "Mozilla/5.0"
         val REDIRECTS = setOf(301, 302, 303, 307, 308)

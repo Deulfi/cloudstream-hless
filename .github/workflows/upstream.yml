@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # The merge brings upstream's build scripts and tests, which run below:
+          # they must not find a token with write access on disk.
+          persist-credentials: false
       - name: Git identity
         run: |
           git config user.name "github-actions[bot]"
@@ -45,16 +48,22 @@ jobs:
             echo "status=${status}"
             if [ "${before}" != "${after}" ]; then echo "changed=true"; else echo "changed=false"; fi
           } >> "$GITHUB_OUTPUT"
-      # A push made with the workflow's own token does not start other
-      # workflows, so the image rebuild must be triggered explicitly.
-      - name: Build and push
+      # Upstream's code runs here, so this step gets no token.
+      - name: Build
         id: build
         if: steps.sync.outputs.status == '0' && steps.sync.outputs.changed == 'true'
+        run: |
+          ./gradlew :engine:test :engine:jar --console=plain > build.log 2>&1 || { cat build.log; exit 1; }
+          ./gradlew --stop >/dev/null 2>&1 || true
+      # A push made with the workflow's own token does not start other
+      # workflows, so the image rebuild must be triggered explicitly.
+      - name: Push
+        if: steps.build.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ./gradlew :engine:test :engine:jar --console=plain > build.log 2>&1 || { cat build.log; exit 1; }
-          git push origin HEAD:main
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           gh workflow run ci.yml --ref main
       - name: Open issue on conflict
         if: steps.sync.outputs.status == '2' || (steps.sync.outputs.status == '0' && steps.build.outcome == 'failure')

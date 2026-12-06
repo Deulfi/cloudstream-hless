@@ -90,14 +90,21 @@ class BootstrapTest {
     @Test
     fun `bootstrap turns extension updates on, because the engine ships with them off`() = runBlocking {
         val client = FakeClient()
-        bootstrap(client)
+        bootstrap(client, autoUpdate = true)
         assertEquals(listOf("autoUpdate:true"), client.calls.take(1))
+    }
+
+    @Test
+    fun `with updates switched off, bootstrap turns them off in the engine too`() = runBlocking {
+        val client = FakeClient()
+        bootstrap(client, autoUpdate = false)
+        assertEquals(listOf("autoUpdate:false"), client.calls.take(1))
     }
 
     @Test
     fun `bootstrap goes on when turning updates on fails`() = runBlocking {
         val client = FakeClient().also { it.autoUpdateFails = true }
-        bootstrap(client)   // must not throw
+        bootstrap(client, autoUpdate = true)   // must not throw
         assertEquals(listOf("autoUpdate:true"), client.calls)
     }
 

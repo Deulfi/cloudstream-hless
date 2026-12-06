@@ -16,7 +16,23 @@ done
 heap=${HLESS_HEAP_MB:-$(( ${mem_mb:-512} * ${HLESS_HEAP_PERCENT:-60} / 100 ))}
 [ "$heap" -lt 192 ] && heap=192
 
-exec java --add-modules=jdk.incubator.foreign --enable-native-access=ALL-UNNAMED \
+# Extensions run inside this JVM, so it should not run as root. Started as root
+# (the container image) with a `hless` user present, hand the data directory to
+# that user and drop to it. HLESS_RUN_AS_ROOT=true keeps root; already a normal
+# user (systemd, docker --user), nothing changes.
+data="${HLESS_DATA:-/data}"
+drop=""
+if [ "$(id -u)" = 0 ] && [ "${HLESS_RUN_AS_ROOT:-false}" != true ] && id hless >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1; then
+  mkdir -p "$data"
+  if [ "$(stat -c %U "$data" 2>/dev/null)" = hless ] || chown -R hless:hless "$data"; then
+    drop="setpriv --reuid=hless --regid=hless --init-groups --no-new-privs --"
+  else
+    echo "hless: WARNING: could not give $data to the hless user; running as root (set HLESS_RUN_AS_ROOT=true to silence this)" >&2
+  fi
+fi
+
+# $drop is unquoted on purpose: empty, or setpriv and its options.
+exec $drop java --add-modules=jdk.incubator.foreign --enable-native-access=ALL-UNNAMED \
   -XX:TieredStopAtLevel=1 -Xms16m "-Xmx${heap}m" \
   -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
   -Dsun.net.inetaddr.ttl=600 -Djava.awt.headless=true \

@@ -80,7 +80,53 @@ private class FakeClient(
     override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {}
 }
 
+private val providerA = ProviderInfoDto(name = "A", providerId = "a", mainUrl = "https://a", language = "en", tvTypes = listOf("Movie"), hasMainPage = true)
+
 class AddonServerTest {
+
+    @Test
+    fun `catalog and meta refuse a provider the server denies, even with a hand-made id`() {
+        val details = DetailsDto(provider = "a", url = "https://a/m1", name = "A Movie", type = "Movie")
+        val engine = FakeClient(providers = listOf(providerA), details = details)
+        val catalog = "hless-" + HlessId.b64url("a")
+        val meta = HlessId("a", "https://a/m1").encode()
+        testApplication {
+            application {
+                addonModule(RecordingService(), engine, null, defaults = Settings(rank = RankSettings(providersDeny = listOf("a"))))
+            }
+            assertEquals(HttpStatusCode.NotFound, client.get("/catalog/movie/$catalog.json").status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/catalog/movie/$catalog/search=x.json").status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/catalog/movie/$catalog/skip=50.json").status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/meta/movie/$meta.json").status)
+            assertEquals(emptyList(), engine.homeCalls)
+            assertEquals(emptyList(), engine.searchCalls)
+        }
+    }
+
+    @Test
+    fun `catalog refuses a provider outside the allow list, one switched off in the link, and an unknown one`() {
+        val engine = FakeClient(providers = listOf(providerA))
+        val catalog = "hless-" + HlessId.b64url("a")
+        testApplication {
+            application { addonModule(RecordingService(), engine, null, defaults = Settings(rank = RankSettings(providersAllow = listOf("Other")))) }
+            assertEquals(HttpStatusCode.NotFound, client.get("/catalog/movie/$catalog.json").status)
+        }
+        testApplication {
+            application { addonModule(RecordingService(), engine, null) }
+            val off = encodePrefs(Prefs(off = listOf("A")))
+            assertEquals(HttpStatusCode.NotFound, client.get("/c~$off/catalog/movie/$catalog.json").status)
+            assertEquals(HttpStatusCode.NotFound, client.get("/catalog/movie/hless-${HlessId.b64url("nope")}.json").status)
+            assertEquals(HttpStatusCode.OK, client.get("/catalog/movie/$catalog.json").status)
+        }
+    }
+
+    @Test
+    fun `forwarded host and scheme count only from a trusted proxy`() {
+        assertEquals("https://hless.example.org", requestOrigin(null, true, "http", "10.0.0.5:7000", "https", "hless.example.org"))
+        assertEquals("http://10.0.0.5:7000", requestOrigin(null, false, "http", "10.0.0.5:7000", "https", "evil.example"))
+        assertEquals("http://localhost", requestOrigin(null, true, "http", null, null, "evil.example/\"><script>"))
+        assertEquals("https://p.example", requestOrigin("https://p.example/", false, "http", "h", "https", "evil.example"))
+    }
 
     @Test
     fun `manifest has the stream catalog and meta resources and CORS headers`() {
@@ -133,6 +179,7 @@ class AddonServerTest {
             SearchResultDto(name = "A Show", url = "https://a/s1", provider = "a", type = "TvSeries"),
         )
         val engine = FakeClient(
+            providers = listOf(providerA),
             homeHandler = { p, _ -> HomePageDto(provider = p, page = 1, lists = listOf(HomePageListDto(name = "l", isHorizontal = true, items = items))) },
         )
         val id = "hless-" + HlessId.b64url("a")
@@ -151,7 +198,7 @@ class AddonServerTest {
 
     @Test
     fun `catalog search route calls the engine search`() {
-        val engine = FakeClient(searchResults = listOf(
+        val engine = FakeClient(providers = listOf(providerA), searchResults = listOf(
             SearchResultDto(name = "Found", url = "https://a/f", provider = "a", type = "Movie"),
         ))
         val id = "hless-" + HlessId.b64url("a")
@@ -168,7 +215,7 @@ class AddonServerTest {
 
     @Test
     fun `catalog skip route pages the home page`() {
-        val engine = FakeClient()
+        val engine = FakeClient(providers = listOf(providerA))
         val id = "hless-" + HlessId.b64url("a")
         testApplication {
             application { addonModule(RecordingService(), engine, null) }
@@ -194,7 +241,7 @@ class AddonServerTest {
                 EpisodeDto(data = "d2", season = 1, episode = 2),
             ),
         )
-        val engine = FakeClient(details = details)
+        val engine = FakeClient(providers = listOf(providerA), details = details)
         val id = HlessId("a", "https://a/m1").encode()
         testApplication {
             application { addonModule(RecordingService(), engine, null) }
@@ -263,7 +310,7 @@ class AddonServerTest {
 
     @Test
     fun `an id this server did not sign is refused before any extension sees its url`() {
-        val engine = FakeClient(details = DetailsDto(provider = "a", url = "x", name = "n", type = "Movie"))
+        val engine = FakeClient(providers = listOf(providerA), details = DetailsDto(provider = "a", url = "x", name = "n", type = "Movie"))
         val real = HlessId("a", "https://a/m1").encode()
         val forged = "hless:" + HlessId.b64url("a") + ":" + HlessId.b64url("http://10.0.0.1/admin") + ":" + real.split(":").last()
         val unsigned = "hless:" + HlessId.b64url("a") + ":" + HlessId.b64url("http://10.0.0.1/admin")
@@ -468,11 +515,12 @@ class AddonServerTest {
             val plain = manifest()
             assertEquals("Hless", plain["name"]!!.jsonPrimitive.content)
             assertEquals(true, plain["logo"]!!.jsonPrimitive.content.endsWith("/logo.png"))
-            val proxied = manifest {
+            // The test client is not a trusted proxy: its forwarded headers change nothing.
+            val untrusted = manifest {
                 headers.append("X-Forwarded-Proto", "https")
                 headers.append("X-Forwarded-Host", "hless.example.org")
             }
-            assertEquals("https://hless.example.org/logo.png", proxied["logo"]!!.jsonPrimitive.content)
+            assertEquals(plain["logo"], untrusted["logo"])
             val hostile = manifest { headers.append("X-Forwarded-Host", "evil.example/\"><script>") }
             assertEquals(true, hostile["logo"]!!.jsonPrimitive.content.startsWith("http://localhost") || hostile["logo"]!!.jsonPrimitive.content.contains("localhost"))
         }

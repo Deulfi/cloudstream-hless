@@ -24,6 +24,8 @@ class SafeFetchTest {
             "127.0.0.1", "127.1.2.3", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1",
             "0.0.0.0", "100.64.0.1", "100.127.255.254", "224.0.0.1", "240.0.0.1", "255.255.255.255",
             "::1", "fd00::1", "fc00::1", "fe80::1", "::",
+            // IPv6 forms that carry an IPv4 address, and IPv4 special-use ranges.
+            "::7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::1", "198.18.0.1", "192.0.0.1",
         )) {
             assertFalse(isPublicAddress(address(text)), text)
         }
@@ -118,6 +120,28 @@ class SafeFetchTest {
         val fetch = SafeFetch(allowPrivate = true)
         assertEquals("ok", String(assertNotNull(fetch.fetch("GET", "$base/r4", emptyMap(), 16)).body))   // r4 -> r5 -> final
         assertNull(fetch.fetch("GET", "$base/r1", emptyMap(), 16))                                      // too many hops
+    }
+
+    @Test
+    fun `a redirect to another site loses the link's cookie and authorization, one on the same site keeps them`() = runBlocking {
+        val seen = mutableMapOf<String, List<String?>>()
+        fun record(path: String, ex: com.sun.net.httpserver.HttpExchange) {
+            seen[path] = listOf("Cookie", "Authorization", "Referer").map { ex.requestHeaders.getFirst(it) }
+            ex.sendResponseHeaders(200, 2)
+            ex.responseBody.use { it.write("ok".toByteArray()) }
+        }
+        val other = server { s -> s.createContext("/elsewhere") { record("elsewhere", it) } }
+        val base = server { s ->
+            s.createContext("/here") { record("here", it) }
+            s.createContext("/away") { ex -> ex.responseHeaders.add("Location", "$other/elsewhere"); ex.sendResponseHeaders(302, -1); ex.close() }
+            s.createContext("/stay") { ex -> ex.responseHeaders.add("Location", "/here"); ex.sendResponseHeaders(302, -1); ex.close() }
+        }
+        val headers = mapOf("Cookie" to "sid=1", "Authorization" to "Bearer t", "Referer" to "https://site.example/")
+        val fetch = SafeFetch(allowPrivate = true)
+        assertNotNull(fetch.fetch("GET", "$base/away", headers, 16))
+        assertEquals(listOf(null, null, "https://site.example/"), seen["elsewhere"])
+        assertNotNull(fetch.fetch("GET", "$base/stay", headers, 16))
+        assertEquals(listOf("sid=1", "Bearer t", "https://site.example/"), seen["here"])
     }
 
     @Test

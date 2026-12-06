@@ -7,6 +7,18 @@ import kotlin.test.assertFailsWith
 class ConfigTest {
 
     @Test
+    fun `a shared server warns about a plain MediaFlow password and a missing secret`() {
+        val mediaflow = mapOf("HLESS_MEDIAFLOW_URL" to "https://mf.example", "HLESS_MEDIAFLOW_PASSWORD" to "pw")
+        assertEquals(emptyList(), ConfigValues(mediaflow + ("HLESS_MEDIAFLOW_ENCRYPT" to "false")).warnings())
+        val plain = ConfigValues(mediaflow + mapOf("HLESS_SHARED" to "true", "HLESS_SECRET" to "s", "HLESS_MEDIAFLOW_ENCRYPT" to "false"))
+        assertEquals(1, plain.warnings().size)
+        assertEquals(true, plain.warnings().single().contains("HLESS_MEDIAFLOW_ENCRYPT"))
+        assertEquals(emptyList(), ConfigValues(mediaflow + mapOf("HLESS_SHARED" to "true", "HLESS_SECRET" to "s")).warnings())
+        val open = ConfigValues(mapOf("HLESS_SHARED" to "true")).warnings()
+        assertEquals(true, open.single().contains("HLESS_SECRET"))
+    }
+
+    @Test
     fun `defaults when env is empty`() {
         val config = ConfigValues(emptyMap())
         assertEquals(7000, config.port)

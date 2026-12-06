@@ -55,7 +55,7 @@ interface StreamService {
  */
 class ServerInfo(val mediaflow: Boolean = false, val publicUrl: String? = null, val shared: Boolean = false)
 
-const val ADDON_VERSION: String = "0.3.4"
+const val ADDON_VERSION: String = "0.3.5"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
@@ -110,29 +110,35 @@ fun Application.addonModule(
             }
             get("/manifest.json") {
                 val settings = call.settings(defaults)
-                call.respond(manifest(providers.get().filter { askProvider(it.name, settings.rank) }, call.origin(server.publicUrl) + "/logo.png"))
+                call.respond(manifest(providers.get().filter { askProvider(it.name, settings.rank) }, call.origin(server.publicUrl, trustedProxies) + "/logo.png"))
             }
             get("/stream/{type}/{id}.json") {
                 val settings = call.settings(defaults)
-                val configureUrl = call.origin(server.publicUrl) + prefix + call.cfgSegment() + "/configure"
+                val configureUrl = call.origin(server.publicUrl, trustedProxies) + prefix + call.cfgSegment() + "/configure"
                 if (!streamLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany(settings.display.label, configureUrl)
                 call.streamRoute(service, settings, configureUrl)
             }
+            // A catalog or meta id names its provider; one the server (or this link) does not
+            // ask is not asked here either, whatever id a client writes by hand.
+            val allowed: suspend ApplicationCall.(String) -> Boolean = { providerId ->
+                val rank = settings(defaults).rank
+                providers.get().any { it.providerId == providerId && askProvider(it.name, rank) }
+            }
             get("/catalog/{type}/{id}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"])
+                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"])
             }
             get("/catalog/{type}/{id}/search={q}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
+                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
             }
             get("/catalog/{type}/{id}/skip={n}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
+                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
             }
             get("/meta/{type}/{id}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.metaRoute(client, type = call.parameters["type"], id = call.parameters["id"])
+                call.metaRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"])
             }
             get("/configure") { call.configureRoute() }
             get("/api/providers") {
@@ -220,14 +226,35 @@ private fun ApplicationCall.cfgSegment(): String = parameters["cfg"]?.let { "/c~
 
 private val SAFE_HOST = Regex("""^[A-Za-z0-9.\-:\[\]]{1,255}$""")
 
-/** The scheme and host this request was addressed to (behind a reverse proxy: as the proxy forwarded it), or the configured public URL. */
-private fun ApplicationCall.origin(publicUrl: String?): String {
+/**
+ * The scheme and host this request was addressed to, or the configured public URL.
+ * `X-Forwarded-Proto` / `-Host` count only from a [trusted] reverse proxy: from anyone
+ * else they would put a host of the client's choosing into answers that may be cached
+ * and shown to others (the configure link, the icon).
+ */
+private fun ApplicationCall.origin(publicUrl: String?, trusted: TrustedProxies): String = requestOrigin(
+    publicUrl,
+    proxied = trusted.trusts(request.local.remoteAddress),
+    scheme = request.local.scheme,
+    host = request.headers[HttpHeaders.Host],
+    forwardedProto = request.headers["X-Forwarded-Proto"],
+    forwardedHost = request.headers["X-Forwarded-Host"],
+)
+
+/** [origin] without the call: [proxied] says whether the connection came from a trusted reverse proxy. */
+internal fun requestOrigin(
+    publicUrl: String?,
+    proxied: Boolean,
+    scheme: String,
+    host: String?,
+    forwardedProto: String?,
+    forwardedHost: String?,
+): String {
     if (publicUrl != null) return publicUrl.trimEnd('/')
-    val proto = request.headers["X-Forwarded-Proto"]?.substringBefore(',')?.trim()?.takeIf { it == "http" || it == "https" }
-        ?: request.local.scheme
-    val host = (request.headers["X-Forwarded-Host"]?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() }
-        ?: request.headers[HttpHeaders.Host])?.takeIf { SAFE_HOST.matches(it) } ?: "localhost"
-    return "$proto://$host"
+    fun first(value: String?) = if (proxied) value?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() } else null
+    val proto = first(forwardedProto)?.takeIf { it == "http" || it == "https" } ?: scheme
+    val name = (first(forwardedHost) ?: host)?.takeIf { SAFE_HOST.matches(it) } ?: "localhost"
+    return "$proto://$name"
 }
 
 /** The providers, cached for 60 s. A failed refresh keeps the previous list. */
@@ -334,6 +361,7 @@ private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = bui
  */
 private suspend fun ApplicationCall.catalogRoute(
     client: EngineClient,
+    allowed: suspend ApplicationCall.(String) -> Boolean,
     type: String?,
     id: String?,
     query: String? = null,
@@ -342,6 +370,7 @@ private suspend fun ApplicationCall.catalogRoute(
     if (type != "movie" && type != "series") return respond(HttpStatusCode.BadRequest)
     val providerId = HlessId.b64urlDecode(id?.removePrefix("hless-").orEmpty())
         ?: return respond(HttpStatusCode.BadRequest)
+    if (!allowed(providerId)) return respond(HttpStatusCode.NotFound)
     val items: List<JsonObject> = try {
         val results = if (query != null) {
             client.search(providerId, query, timeoutMs = 30_000)
@@ -368,9 +397,10 @@ private suspend fun ApplicationCall.catalogRoute(
 }
 
 /** Meta (3b): the engine details of one hless id, mapped to a Stremio meta. */
-private suspend fun ApplicationCall.metaRoute(client: EngineClient, type: String?, id: String?) {
+private suspend fun ApplicationCall.metaRoute(client: EngineClient, allowed: suspend ApplicationCall.(String) -> Boolean, type: String?, id: String?) {
     val hless = HlessId.decode(id.orEmpty())
         ?: return respond(HttpStatusCode.BadRequest)
+    if (!allowed(hless.providerId)) return respond(HttpStatusCode.NotFound)
     val meta: JsonObject = try {
         val details = client.details(hless.providerId, hless.url, timeoutMs = 30_000)
         buildJsonObject {

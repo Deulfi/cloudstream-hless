@@ -71,6 +71,11 @@ User=hless
 EnvironmentFile=/etc/hless.env
 ExecStart=/bin/sh /opt/hless/hless-entrypoint.sh com.lagradost.hless.HlessMainKt
 Restart=on-failure
+# Extensions run inside this process: keep it away from the rest of the machine.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -106,7 +111,7 @@ configuration page overrides them per installed link.
 | `HLESS_PORT` | `7000` | Addon port. |
 | `HLESS_ENGINE_PORT` | `17171` | The engine's own port, bound to 127.0.0.1 only. |
 | `HLESS_SECRET` | none | Path prefix for every address (`/<secret>/...`). Set it when the addon is reachable from the internet. |
-| `HLESS_PUBLIC_URL` | from request headers | Public base address, used in the manifest and for the icon. |
+| `HLESS_PUBLIC_URL` | from request headers | Public base address, used in the manifest, for the icon and the configure link. Without it, `X-Forwarded-Host` / `-Proto` count only from `HLESS_TRUSTED_PROXIES`. |
 | `HLESS_LANGS` | `en` | Preferred audio languages, e.g. `de,en`; others are sorted last. |
 | `HLESS_MIN_QUALITY` / `HLESS_MAX_QUALITY` | `0` / `0` | Resolution range in pixels of height; `0` is no limit. Unknown resolutions are never hidden. |
 | `HLESS_HEAP_MB` / `HLESS_HEAP_PERCENT` | auto / `60` | JVM heap: a fixed size in MB, or the share of the container's memory (read from `/proc/meminfo`, at least 192 MB). Used by the image's launcher. |
@@ -132,7 +137,10 @@ configuration page overrides them per installed link.
 | `HLESS_MEDIAFLOW_ENCRYPT` | `true` | Hand out MediaFlow's encrypted, expiring URLs (`/generate_url`, valid 12 h) instead of ones with the password in them. |
 | `HLESS_SHARED` | `false` | Several people use the server: the configuration page then shows no search statistics. See below. |
 | `HLESS_RATE_LIMIT` | `0`, shared: `30` | Stream requests per minute per address (catalogs and meta: ten times that); `0` is no limit. IPv6 addresses count per /64. |
-| `HLESS_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` says who the client is: addresses or CIDR ranges, comma-separated, or `private` for any private address. A request from anywhere else counts under the address it came from, whatever its headers say. |
+| `HLESS_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` / `-Host` / `-Proto` are believed: addresses or CIDR ranges, comma-separated, or `private` for any private address. A request from anywhere else counts under the address it came from, whatever its headers say. |
+| `HLESS_EXTENSIONS_LAN` | `false` | Let extensions reach loopback, LAN and other private addresses (e.g. a provider for a media server at home). Off, their connections go to public addresses only. |
+| `HLESS_EXTENSION_UPDATES` | `true` | The engine updates installed extensions from their repositories by itself. `false` keeps the installed versions until you update them (fewer surprises, no fixes). |
+| `HLESS_RUN_AS_ROOT` | `false` | The image's launcher gives the data directory to the `hless` user and drops root; `true` keeps root. |
 
 ## Hosting for several people
 
@@ -159,6 +167,25 @@ own addon link, not on the server. For a server that others use too:
   makes the next one's faster), and a limit of 150 provider searches running at
   once, for everybody together.
 - Memory grows with the providers, not the people: the work per title is shared.
+
+## Security notes
+
+- **Extensions are code, and they run inside the hless process**, not in the
+  sandboxed workers the macOS app uses (there is no sandbox for them on Linux).
+  An extension can read everything hless can: its settings (MediaFlow password,
+  TMDB key, secret), its data directory and the engine's token. Only add
+  repositories whose owners you trust. Extension updates are on by default, so a
+  repository owner can change that code at any time (`HLESS_EXTENSION_UPDATES=false`
+  keeps the installed versions).
+- What limits the damage: the image runs as the unprivileged `hless` user, and
+  extension traffic may only reach public addresses (`HLESS_EXTENSIONS_LAN`).
+  The engine's own port listens on 127.0.0.1 and needs a token.
+- Provider page addresses in `hless:` ids are signed by the server; a client cannot
+  make an extension open an address of its own choosing.
+- Providers in `HLESS_PROVIDERS_DENY` (or outside `_ALLOW`) are never asked, also
+  not through a catalog or meta request written by hand.
+- A person's preferences, including their own MediaFlow password, live in their
+  addon link. Reverse-proxy access logs record that link; keep those logs private.
 
 ## How it works, briefly
 
