@@ -61,6 +61,8 @@ class EngineSandboxTest {
         assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 0 to 6)))
         assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = null)))
         assertTrue("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 1 to 0)))
+        // A read-only /proc/sys (Proxmox LXC) refuses it: the sandbox goes on without it.
+        assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 1 to 0, disableUserns = false)))
     }
 
     @Test

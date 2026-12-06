@@ -46,6 +46,11 @@ data class SandboxHost(
     /** False when `HLESS_EXTENSIONS_LAN` lets extensions reach non-public addresses. */
     val publicEgress: Boolean,
     val lang: String,
+    /**
+     * `--disable-userns`: bubblewrap writes `/proc/sys/user/max_user_namespaces`
+     * for it, which a container with a read-only `/proc/sys` (Proxmox LXC) refuses.
+     */
+    val disableUserns: Boolean = true,
 )
 
 /**
@@ -100,7 +105,7 @@ object EngineSandbox {
         addAll(listOf("--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"))
         // No new user namespaces inside: they are kernel attack surface the engine never needs.
         val (major, minor) = host.bwrapVersion ?: (0 to 0)
-        if (major > 0 || minor >= 8) {
+        if (host.disableUserns && (major > 0 || minor >= 8)) {
             add("--disable-userns")
         }
         // Its own session: no TIOCSTI keystrokes into a terminal hless was started from.
@@ -225,6 +230,17 @@ object EngineSandbox {
      * Starts a JVM in exactly the sandbox the engine will get and lets it print
      * its version: null when that worked, else the reason (bubblewrap's message).
      */
+    /**
+     * [trial], and when only `--disable-userns` is refused (a read-only
+     * `/proc/sys`), the sandbox without it: the host to use and the failure, if any.
+     */
+    fun settle(host: SandboxHost): Pair<SandboxHost, String?> {
+        val failure = trial(host) ?: return host to null
+        if (!host.disableUserns || !failure.contains("max_user_namespaces")) return host to failure
+        val without = host.copy(disableUserns = false)
+        return without to trial(without)
+    }
+
     fun trial(host: SandboxHost): String? {
         val command = bwrapArgs(host) + listOf(host.javaBin, "-Xshare:auto", "-version")
         val (status, output) = runCatching { run(command, environment(host), 30) }

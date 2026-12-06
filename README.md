@@ -212,7 +212,9 @@ The log says `hless: engine sandboxed (bwrap, … MB heap)` when it is on. Then 
 
 It needs bubblewrap (in the image; `apt install bubblewrap` elsewhere) and
 unprivileged user namespaces. A plain Debian host with the systemd unit above has
-them; Docker's default profiles do not (see [With Docker](#with-docker)). Without
+them; Docker's default profiles do not (see [With Docker](#with-docker)). In a Proxmox LXC
+(read-only `/proc/sys`) it runs without blocking nested user namespaces, and the log
+says so. Without
 them, `auto` runs extensions inside hless as before and logs a `WARNING` with the
 reason, and `on` refuses to start. Search and links are not slower (hless already
 talks to the engine over local HTTP); the second JVM costs about 100 MB more memory,

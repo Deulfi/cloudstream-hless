@@ -45,9 +45,10 @@ fun main() {
  * can (docs/linux-sandbox.md), else in this process as before.
  */
 private fun startEngine(token: String) {
-    val (host, unavailable) = if (Config.sandbox == SandboxMode.OFF) null to null
+    val (detected, unavailable) = if (Config.sandbox == SandboxMode.OFF) null to null
     else EngineSandbox.detect(publicEgress = !Config.extensionsLan)
-    val failure = unavailable ?: host?.let(EngineSandbox::trial)
+    val (host, failure) = if (unavailable != null || detected == null) detected to unavailable
+    else EngineSandbox.settle(detected)
     when (val choice = EngineSandbox.choose(Config.sandbox, failure)) {
         is EngineSandbox.Choice.Refuse -> {
             System.err.println("hless: ${choice.reason}")
@@ -56,7 +57,8 @@ private fun startEngine(token: String) {
         EngineSandbox.Choice.Sandbox -> {
             val sandbox = host!!
             EngineSandbox.supervise(EngineSandbox.start(sandbox, Config.enginePort, token))
-            println("hless: engine sandboxed (bwrap, ${sandbox.engineHeapMb} MB heap)")
+            val nested = if (sandbox.disableUserns) "" else ", nested user namespaces allowed: /proc/sys is read-only here"
+            println("hless: engine sandboxed (bwrap, ${sandbox.engineHeapMb} MB heap$nested)")
         }
         is EngineSandbox.Choice.InProcess -> {
             choice.warning?.let { println("hless: WARNING: $it") }
