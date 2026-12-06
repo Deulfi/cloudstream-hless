@@ -23,6 +23,7 @@ class ResolverTest {
     private class SearchClient(
         private val results: List<SearchResultDto>,
         private val searchMs: Long = 0,
+        private val detailsYear: Int? = null,
     ) : EngineClient {
         val searches = AtomicInteger(0)
 
@@ -35,7 +36,7 @@ class ResolverTest {
             return results
         }
         override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
-            DetailsDto(provider = providerId, url = url, name = "n", type = "Movie", movieData = "data")
+            DetailsDto(provider = providerId, url = url, name = "n", type = "Movie", movieData = "data", year = detailsYear)
         override suspend fun home(providerId: String, page: Int, timeoutMs: Long): HomePageDto = error("not used")
         override suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto = error("not used")
         override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
@@ -78,6 +79,25 @@ class ResolverTest {
         assertEquals("data", resolveData(client, "p", "movie", id, info, 5_000, cache))
         assertEquals("data", resolveData(client, "p", "movie", id, info, 5_000, cache))
         assertEquals(1, client.searches.get())
+    }
+
+    @Test
+    fun `a film whose own page gives another year is not the film, and is remembered as not there`() = runBlocking {
+        val hit = SearchResultDto(name = "Some Movie", url = "https://p/page", provider = "p", type = "Movie")
+        for (year in listOf(2018, 2022)) {
+            val client = SearchClient(listOf(hit), detailsYear = year)
+            val cache = cache()
+            cache.store("tt1", "p", "https://p/page")   // also one remembered before the check existed
+            assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache), "$year")
+            assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache), "$year")
+            assertEquals(0, client.searches.get())
+            assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache()), "$year")
+        }
+        for (year in listOf(null, 0, 20202020, 2019, 2020, 2021)) {
+            assertEquals("data", resolveData(SearchClient(listOf(hit), detailsYear = year), "p", "movie", id, info, 5_000, cache()), "$year")
+        }
+        val unknown = TitleInfo(listOf("Some Movie"), null)
+        assertEquals("data", resolveData(SearchClient(listOf(hit), detailsYear = 1990), "p", "movie", id, unknown, 5_000, cache()))
     }
 
     @Test

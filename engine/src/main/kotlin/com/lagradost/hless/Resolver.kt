@@ -18,6 +18,8 @@ private const val SLOW_SEARCH_MS = 6_000L
  * [pickAnimeEpisode] (or the only episode, when the provider models films
  * as one episode).
  *
+ * A film whose details page gives another year is a miss, too.
+ *
  * Network failures are not stored as misses; a details 404 / provider_no_data
  * forgets the cached url.
  */
@@ -134,6 +136,13 @@ suspend fun resolveData(
         }
         throw e
     }
+    // Many sites give the year only on the title's own page. The rule is pickMatch's: two or
+    // more years off is another film (a 2019 talk called "Matrix"). Not for series, where
+    // sites often give a season's year.
+    if (type == "movie" && !kitsu && isAnotherYear(details.year, info.year)) {
+        cache.store(key, providerId, null)
+        return null
+    }
     return when {
         kitsu && id.episode == null -> details.movieData
             ?: details.episodes.singleOrNull()?.data
@@ -147,3 +156,7 @@ suspend fun resolveData(
         else -> null
     }
 }
+
+/** Both years known and two or more apart. An impossible year (0, or Kellerkino's "19991999") counts as unknown. */
+internal fun isAnotherYear(found: Int?, wanted: Int?): Boolean =
+    found != null && wanted != null && found in 1880..2100 && kotlin.math.abs(found - wanted) >= 2
