@@ -72,3 +72,6 @@ replay_pid*
 # Internal work plans, kept locally only
 /docs/plans/
 /docs/PLAN.md
+
+# Claude Code: machine-local notes (test server details)
+CLAUDE.local.md

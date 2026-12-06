@@ -4,6 +4,12 @@ import com.lagradost.macos.models.StreamLinkDto
 import com.lagradost.macos.models.SubtitleDto
 import kotlin.math.roundToInt
 
+/** Below this a probed "file" is not the video (an error page, an empty body). */
+internal const val MIN_FILE_BYTES = 1_000_000L
+
+/** No watchable video streams below this; a lower figure means the size was not the video's. */
+internal const val MIN_VIDEO_KBPS = 100
+
 /** Who a link came from. */
 data class ProviderRef(val name: String, val id: String, val language: String?)
 
@@ -46,12 +52,16 @@ object StreamMapper {
         val facts = item.facts
         val master = facts?.takeIf { it.kind == Kind.MASTER }
         val heights = master?.heights?.takeIf { it.isNotEmpty() } ?: listOfNotNull(knownHeight(link.quality))
-        val sizeBytes = facts?.takeIf { it.kind == Kind.FILE }?.sizeBytes
         val runtimeSec = ctx.runtimeSec?.takeIf { it > 0 }
+        // A size no video of this length could have (an error page, a redirect's body, a
+        // host answering 0) is not the file's: show nothing rather than "0 MB · ~0.0 Mbps".
+        val sizeBytes = facts?.takeIf { it.kind == Kind.FILE }?.sizeBytes
+            ?.takeIf { it >= MIN_FILE_BYTES }
+            ?.takeIf { runtimeSec == null || it * 8.0 / runtimeSec / 1000.0 >= MIN_VIDEO_KBPS }
         val bitrateKbps = when {
             sizeBytes != null && runtimeSec != null -> (sizeBytes * 8.0 / runtimeSec / 1000.0).roundToInt()
             else -> master?.topBandwidthKbps
-        }?.takeIf { it > 0 }
+        }?.takeIf { it >= MIN_VIDEO_KBPS }
 
         val streamSubtitles = subtitles
             .filter { it.url.startsWith("http://") || it.url.startsWith("https://") }

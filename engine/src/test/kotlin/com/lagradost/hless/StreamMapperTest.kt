@@ -153,6 +153,15 @@ class StreamMapperTest {
     }
 
     @Test
+    fun `a size that cannot be the video is left out, with its bitrate`() {
+        for ((size, runtime) in listOf(0L to 7200.0, 120_000L to 7200.0, 30_000_000L to 7200.0, 0L to null, 400_000L to null)) {
+            val candidate = stream(map(link("https://a", type = "VIDEO"), LinkFacts(Kind.FILE, sizeBytes = size), runtimeSec = runtime))
+            assertTrue("💾" !in candidate.stream.description, "$size bytes, $runtime s")
+            assertEquals(null, candidate.stream.behaviorHints?.videoSize, "$size bytes, $runtime s")
+        }
+    }
+
+    @Test
     fun `the binge group does not depend on the probe`() {
         val plain = stream(map(link("https://a", quality = 400, source = "Voe")))
         val probed = stream(map(link("https://a", quality = 400, source = "Voe"), LinkFacts(Kind.MASTER, listOf(720))))
