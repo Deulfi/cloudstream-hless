@@ -28,7 +28,7 @@ the secrets.
   refuses to start without the sandbox.
 - **Cost:** one extra JVM (about 60–100 MB resident), about 1 s more at startup,
   **no added latency** on search or links calls (they are loopback HTTP today
-  too), about 250 lines of hless-side Kotlin, **no edits to the engine code**
+  too), about 320 lines of hless-side Kotlin, **no edits to the engine code**
   (`com.lagradost.macos`), and a 100 KB package in the image.
 - **Not chosen now:** the engine's own per-extension workers (ADR-0016) with a
   Linux launcher. They are the stronger model, but hless installs ~100
@@ -38,8 +38,9 @@ the secrets.
 - **Main limit:** in plain Docker, `bwrap` cannot create namespaces (the default
   seccomp and AppArmor profiles and the masked `/proc` block it), so `auto`
   falls back there unless the container is started with extra
-  `--security-opt`s. Debian/Ubuntu hosts with systemd work after
-  `apt install bubblewrap`.
+  `--security-opt`s. Debian hosts with systemd should work after
+  `apt install bubblewrap` (Ubuntu 23.10+ also needs its user-namespace
+  restriction lifted); not yet tried on a real host.
 
 ## 1. What exists
 
@@ -142,7 +143,7 @@ not measurements; Docker is not available on the machine this was written on.
 
 | Option | hless code | Engine (`com.lagradost.macos`) edits |
 | :--- | :--- | :--- |
-| **Engine child in bwrap** | ≈250 lines (`EngineSandbox.kt`, `EngineMain.kt`, `HlessMain` wiring), ≈25 lines in the entrypoint, tests. | **None.** The engine already runs standalone (`MainKt <port>`, token and options over stdin, exits on stdin EOF). |
+| **Engine child in bwrap** | ≈320 lines (`EngineSandbox.kt`, `EngineMain.kt`, `HlessMain` wiring), ≈25 lines in the entrypoint, tests. | **None.** The engine already runs standalone (`MainKt <port>`, token and options over stdin, exits on stdin EOF). |
 | Per-extension workers + bwrap | Linux launcher ≈200 lines, Unix-socket egress relay ≈100 lines, AppCDS archive in the image build. | A launcher hook in `WorkerLauncher.kt` and `Main.kt` (≈15 lines in files upstream keeps changing: `worker/` changed in 3 upstream commits between 1.0.0 in October and November 2026), plus `WorkerPool` tuning; every weekly sync risks conflicts there. |
 | Landlock helper | C helper ≈80 lines + Kotlin wiring; on its own it covers the filesystem and `/proc` of other processes, not the environment variables the child inherits (those are handled by the process split anyway). | None. |
 | Separate user | Shell supervisor or `CAP_SETUID` handling, data-directory migration. | None, but the engine's `chmod 700` of its root forces a new layout. |

@@ -50,6 +50,7 @@ class ConfigTest {
         assertEquals(SortMode.LANG, config.sort)
         assertEquals(4_000L, config.minWaitMs)
         assertEquals(2_000L, config.quietMs)
+        assertEquals(SandboxMode.AUTO, config.sandbox)
     }
 
     @Test
@@ -83,6 +84,7 @@ class ConfigTest {
             mapOf("HLESS_SORT" to "random"),
             mapOf("HLESS_VARIANTS" to "some"),
             mapOf("HLESS_ICONS" to "maybe"),
+            mapOf("HLESS_SANDBOX" to "sometimes"),
         )) {
             val failure = assertFailsWith<IllegalStateException> { ConfigValues(env) }
             assertEquals(true, failure.message!!.contains(env.keys.single()))

@@ -45,6 +45,8 @@ class ConfigValues(env: Map<String, String>) {
     val extensionsLan: Boolean
     /** The engine updates installed extensions by itself; off keeps the versions installed. */
     val extensionUpdates: Boolean
+    /** Run the engine and its extensions in a bubblewrap child process (docs/linux-sandbox.md). */
+    val sandbox: SandboxMode
 
     init {
         port = intVar(env, "HLESS_PORT", 7000)
@@ -93,6 +95,7 @@ class ConfigValues(env: Map<String, String>) {
         } ?: TrustedProxies.DEFAULT
         extensionsLan = boolVar(env, "HLESS_EXTENSIONS_LAN", false)
         extensionUpdates = boolVar(env, "HLESS_EXTENSION_UPDATES", true)
+        sandbox = enumVar(env, "HLESS_SANDBOX", SandboxMode.AUTO, SandboxMode::parse, "auto, on or off")
     }
 
     /**
@@ -193,5 +196,6 @@ object Config {
     val trustedProxies: TrustedProxies get() = values.trustedProxies
     val extensionsLan: Boolean get() = values.extensionsLan
     val extensionUpdates: Boolean get() = values.extensionUpdates
+    val sandbox: SandboxMode get() = values.sandbox
     fun warnings(): List<String> = values.warnings()
 }

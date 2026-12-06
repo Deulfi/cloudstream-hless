@@ -5,6 +5,7 @@
 # the cgroup limit ourselves and take the smaller.
 #   HLESS_HEAP_MB       fixed heap in MB (overrides everything)
 #   HLESS_HEAP_PERCENT  share of the memory for the heap (default 60)
+#   HLESS_ENGINE_HEAP_MB  with the sandbox: the engine's heap (default two thirds of the above)
 mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
 for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
   limit=$(cat "$f" 2>/dev/null)
@@ -16,7 +17,7 @@ done
 heap=${HLESS_HEAP_MB:-$(( ${mem_mb:-512} * ${HLESS_HEAP_PERCENT:-60} / 100 ))}
 [ "$heap" -lt 192 ] && heap=192
 
-# Extensions run inside this JVM, so it should not run as root. Started as root
+# Extensions run inside this JVM (or, sandboxed, in a child of it), so it should not run as root. Started as root
 # (the container image) with a `hless` user present, hand the data directory to
 # that user and drop to it. HLESS_RUN_AS_ROOT=true keeps root; already a normal
 # user (systemd, docker --user), nothing changes.
@@ -31,9 +32,29 @@ if [ "$(id -u)" = 0 ] && [ "${HLESS_RUN_AS_ROOT:-false}" != true ] && id hless >
   fi
 fi
 
-# $drop is unquoted on purpose: empty, or setpriv and its options.
+# With HLESS_SANDBOX (auto by default) the addon runs the engine and its extensions
+# in a bubblewrap child JVM (docs/linux-sandbox.md). When bubblewrap can create its
+# namespaces here, split the heap: a third for the addon, the rest for the engine.
+# hless itself decides with a full trial run; this check only sizes the heaps.
+addon_heap=$heap
+engine_opt=""
+case "$1:$(printf %s "${HLESS_SANDBOX:-auto}" | tr 'A-Z' 'a-z')" in
+  *:off|*:false|*:0|*:no) ;;
+  # Only the addon starts a sandboxed engine; the engine alone keeps the whole heap.
+  *HlessMainKt:*)
+    # $drop: check as the user that will run hless.
+    if command -v bwrap >/dev/null 2>&1 &&
+      $drop bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev true >/dev/null 2>&1; then
+      addon_heap=$((heap / 3)); [ "$addon_heap" -lt 128 ] && addon_heap=128
+      engine_heap=${HLESS_ENGINE_HEAP_MB:-$((heap - addon_heap))}; [ "$engine_heap" -lt 160 ] && engine_heap=160
+      engine_opt="-Dhless.engine.heapMb=$engine_heap"
+    fi
+    ;;
+esac
+
+# $drop and $engine_opt are unquoted on purpose: empty, or options.
 exec $drop java --add-modules=jdk.incubator.foreign --enable-native-access=ALL-UNNAMED \
-  -XX:TieredStopAtLevel=1 -Xms16m "-Xmx${heap}m" \
+  -XX:TieredStopAtLevel=1 -Xms16m "-Xmx${addon_heap}m" $engine_opt \
   -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
   -Dsun.net.inetaddr.ttl=600 -Djava.awt.headless=true \
   -Dcs.cloudstream.home="${HLESS_DATA:-/data}" \

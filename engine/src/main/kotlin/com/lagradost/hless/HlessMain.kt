@@ -10,17 +10,10 @@ import java.security.SecureRandom
 fun main() {
     System.setProperty("java.awt.headless", "true")
     for (warning in Config.warnings()) println("hless: WARNING: $warning")
-    // Extensions run in this process, without the worker sandbox and its egress proxy: keep their
-    // traffic (and that of the pages they follow) off loopback and the LAN unless told otherwise.
-    com.lagradost.macos.network.PublicEgress.enabled = !Config.extensionsLan
-    // The engine is started in-process with its own bearer token, handed over
-    // via argv (SEC-02 warns but accepts; stdin is for external supervisors).
     val token = ByteArray(32)
         .also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }
-    Thread({
-        com.lagradost.macos.main(arrayOf(Config.enginePort.toString(), token))
-    }, "engine").apply { isDaemon = true }.start()
+    startEngine(token)
 
     val client = OkHttpEngineClient("http://127.0.0.1:${Config.enginePort}", token)
     val titles = TitleSource()
@@ -45,4 +38,36 @@ fun main() {
     // install; those providers simply appear when they are ready.
     background.launch { bootstrap(client) }
     startAddonServer(StreamServiceImpl(client, titles), client)
+}
+
+/**
+ * In a bubblewrap child process when [Config.sandbox] allows and the machine
+ * can (docs/linux-sandbox.md), else in this process as before.
+ */
+private fun startEngine(token: String) {
+    val (host, unavailable) = if (Config.sandbox == SandboxMode.OFF) null to null
+    else EngineSandbox.detect(publicEgress = !Config.extensionsLan)
+    val failure = unavailable ?: host?.let(EngineSandbox::trial)
+    when (val choice = EngineSandbox.choose(Config.sandbox, failure)) {
+        is EngineSandbox.Choice.Refuse -> {
+            System.err.println("hless: ${choice.reason}")
+            kotlin.system.exitProcess(1)
+        }
+        EngineSandbox.Choice.Sandbox -> {
+            val sandbox = host!!
+            EngineSandbox.supervise(EngineSandbox.start(sandbox, Config.enginePort, token))
+            println("hless: engine sandboxed (bwrap, ${sandbox.engineHeapMb} MB heap)")
+        }
+        is EngineSandbox.Choice.InProcess -> {
+            choice.warning?.let { println("hless: WARNING: $it") }
+            // Extensions run in this process, without a sandbox or the worker egress proxy: keep their
+            // traffic (and that of the pages they follow) off loopback and the LAN unless told otherwise.
+            com.lagradost.macos.network.PublicEgress.enabled = !Config.extensionsLan
+            // The engine is started in-process with its own bearer token, handed over
+            // via argv (SEC-02 warns but accepts; stdin is for external supervisors).
+            Thread({
+                com.lagradost.macos.main(arrayOf(Config.enginePort.toString(), token))
+            }, "engine").apply { isDaemon = true }.start()
+        }
+    }
 }

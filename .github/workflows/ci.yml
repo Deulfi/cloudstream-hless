@@ -87,6 +87,40 @@ jobs:
             sleep 1
           done
           docker logs smoke; exit 1
+      # The addon with its engine in the bubblewrap sandbox (docs/linux-sandbox.md). Docker's
+      # default seccomp and AppArmor profiles and its masked /proc keep bwrap from creating
+      # namespaces, and the runner restricts unprivileged user namespaces: opened here only.
+      - name: Sandboxed engine starts without the addon's secrets or data
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          docker run -d --name sandboxed --network host \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+            -e HLESS_SANDBOX=on -e HLESS_PORT=7001 -e HLESS_ENGINE_PORT=17172 -e HLESS_TMDB_KEY=ci-secret-canary \
+            hless:ci
+          for i in $(seq 1 90); do
+            docker logs sandboxed 2>&1 | grep -q 'engine ready' && break
+            sleep 1
+          done
+          docker logs sandboxed 2>&1 | grep 'engine sandboxed' && docker logs sandboxed 2>&1 | grep -q 'engine ready' \
+            || { docker logs sandboxed; exit 1; }
+          curl -fsS -m 5 http://127.0.0.1:7001/manifest.json >/dev/null
+          docker exec -u hless sandboxed sh -c '
+            set -e
+            # The check would pass vacuously if the addon did not hold the canary itself.
+            tr "\0" "\n" < /proc/1/environ | grep -q ci-secret-canary
+            found=""
+            for p in /proc/[0-9]*; do
+              cmd=$(tr "\0" " " < $p/cmdline 2>/dev/null) || continue
+              case "$cmd" in */java*EngineMainKt*) ;; *) continue ;; esac
+              case "$cmd" in *bwrap*) continue ;; esac
+              found=$p
+              if tr "\0" "\n" < $p/environ | grep -E "^HLESS_|ci-secret-canary"; then echo "engine sees the addon environment"; exit 1; fi
+              grep " /data/hless " $p/mountinfo | grep -q tmpfs || { echo "engine sees /data/hless"; cat $p/mountinfo; exit 1; }
+              grep -q " /proc " $p/mountinfo
+            done
+            [ -n "$found" ] || { echo "no sandboxed engine process"; exit 1; }
+            echo "sandboxed engine $found: clean environment, /data/hless hidden"
+          '
       # Only a version tag (v1.2.3) publishes the image; pushes to main just build and test it.
       - name: Push to GHCR
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

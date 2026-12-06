@@ -25,6 +25,12 @@ docker run -d --name hless --restart unless-stopped -p 7000:7000 -v hless-data:/
   ghcr.io/deulfi/cloudstream-hless:latest
 ```
 
+With Docker's default security profiles, extensions run inside the hless process and
+the log says so (see [Extension sandbox](#extension-sandbox)). To sandbox them, add
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`
+(and on an Ubuntu 23.10+ host, `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`).
+Those options also loosen the container's own confinement; weigh which matters more to you.
+
 ### Without Docker (Debian 12)
 
 Builds the jar from source and runs it as a systemd service under its own user.
@@ -34,7 +40,7 @@ instead). The first build downloads Gradle and the dependencies and takes a few 
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git openjdk-17-jdk-headless
+sudo apt-get install -y git openjdk-17-jdk-headless bubblewrap
 
 # build
 git clone --depth 1 https://github.com/Deulfi/cloudstream-hless.git ~/hless-src
@@ -71,7 +77,9 @@ User=hless
 EnvironmentFile=/etc/hless.env
 ExecStart=/bin/sh /opt/hless/hless-entrypoint.sh com.lagradost.hless.HlessMainKt
 Restart=on-failure
-# Extensions run inside this process: keep it away from the rest of the machine.
+# Extensions run in a bubblewrap sandbox below this process (or inside it, without
+# bubblewrap): keep it away from the rest of the machine. Do not add RestrictNamespaces=,
+# which keeps bubblewrap from working.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
@@ -139,6 +147,8 @@ configuration page overrides them per installed link.
 | `HLESS_RATE_LIMIT` | `0`, shared: `30` | Stream requests per minute per address (catalogs and meta: ten times that); `0` is no limit. IPv6 addresses count per /64. |
 | `HLESS_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` / `-Host` / `-Proto` are believed: addresses or CIDR ranges, comma-separated, or `private` for any private address. A request from anywhere else counts under the address it came from, whatever its headers say. |
 | `HLESS_EXTENSIONS_LAN` | `false` | Let extensions reach loopback, LAN and other private addresses (e.g. a provider for a media server at home). Off, their connections go to public addresses only. |
+| `HLESS_SANDBOX` | `auto` | Run the engine and its extensions in a [bubblewrap sandbox](#extension-sandbox). `auto` uses it when it works here and otherwise warns and runs them inside hless; `on` refuses to start without it; `off` never uses it. |
+| `HLESS_ENGINE_HEAP_MB` | two thirds of the heap | With the sandbox: the engine's heap. hless then keeps the rest (at least 128 MB). Used by the image's launcher. |
 | `HLESS_EXTENSION_UPDATES` | `true` | The engine updates installed extensions from their repositories by itself. `false` keeps the installed versions until you update them (fewer surprises, no fixes). |
 | `HLESS_RUN_AS_ROOT` | `false` | The image's launcher gives the data directory to the `hless` user and drops root; `true` keeps root. |
 
@@ -170,13 +180,10 @@ own addon link, not on the server. For a server that others use too:
 
 ## Security notes
 
-- **Extensions are code, and they run inside the hless process**, not in the
-  sandboxed workers the macOS app uses (there is no sandbox for them on Linux).
-  An extension can read everything hless can: its settings (MediaFlow password,
-  TMDB key, secret), its data directory and the engine's token. Only add
-  repositories whose owners you trust. Extension updates are on by default, so a
-  repository owner can change that code at any time (`HLESS_EXTENSION_UPDATES=false`
-  keeps the installed versions).
+- **Extensions are code.** Only add repositories whose owners you trust.
+  Extension updates are on by default, so a repository owner can change that code
+  at any time (`HLESS_EXTENSION_UPDATES=false` keeps the installed versions).
+  Where they run, and what they can reach, is below.
 - What limits the damage: the image runs as the unprivileged `hless` user, and
   extension traffic may only reach public addresses (`HLESS_EXTENSIONS_LAN`).
   The engine's own port listens on 127.0.0.1 and needs a token.
@@ -186,6 +193,31 @@ own addon link, not on the server. For a server that others use too:
   not through a catalog or meta request written by hand.
 - A person's preferences, including their own MediaFlow password, live in their
   addon link. Reverse-proxy access logs record that link; keep those logs private.
+
+## Extension sandbox
+
+With `HLESS_SANDBOX` (default `auto`), hless starts the engine, which runs the
+extensions, as a separate JVM inside [bubblewrap](https://github.com/containers/bubblewrap).
+The log says `hless: engine sandboxed (bwrap, … MB heap)` when it is on. Then an extension:
+
+- cannot read hless's settings (MediaFlow password, TMDB key, secret): the engine
+  starts with an empty environment, and hless's process is not visible to it;
+- cannot see `/data/hless` (the key that signs `hless:` ids, the match cache) or
+  anything on the machine beyond the Java runtime, the jar, a few files in `/etc`
+  (TLS roots, DNS, time zone) and the engine's own data;
+- can still read the engine's own state and token and the other extensions,
+  which share its process, and reach the network as before (public addresses only
+  unless `HLESS_EXTENSIONS_LAN`, but enforced in the engine's HTTP client, which
+  extension code can bypass).
+
+It needs bubblewrap (in the image; `apt install bubblewrap` elsewhere) and
+unprivileged user namespaces. A plain Debian host with the systemd unit above has
+them; Docker's default profiles do not (see [With Docker](#with-docker)). Without
+them, `auto` runs extensions inside hless as before and logs a `WARNING` with the
+reason, and `on` refuses to start. Search and links are not slower (hless already
+talks to the engine over local HTTP); the second JVM costs about 100 MB more memory,
+so give the container that much more. The design, the alternatives and what is
+not done yet are in [docs/linux-sandbox.md](docs/linux-sandbox.md).
 
 ## How it works, briefly
 
