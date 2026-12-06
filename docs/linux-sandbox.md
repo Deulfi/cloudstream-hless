@@ -23,9 +23,10 @@ the secrets.
   environment, its own user/PID/IPC/UTS namespaces, a read-only view of the
   runtime, read-write access only to the engine's data with `/data/hless`
   hidden, and its own `/proc` and `/tmp`.
-- **Setting:** `HLESS_SANDBOX=auto|on|off`, default `auto`: sandboxed when
-  `bwrap` works, otherwise today's in-process mode plus a startup warning. `on`
-  refuses to start without the sandbox.
+- **Setting:** `HLESS_SANDBOX=auto|on|off`, default `auto`: on a shared server
+  (`HLESS_SHARED`) sandboxed when `bwrap` works, otherwise today's in-process
+  mode plus a startup warning; a personal server runs in-process (0.4.2). `on`
+  always sandboxes and refuses to start without it.
 - **Cost:** one extra JVM (about 60–100 MB resident), about 1 s more at startup,
   **no added latency** on search or links calls (they are loopback HTTP today
   too), about 320 lines of hless-side Kotlin, **no edits to the engine code**
@@ -187,7 +188,12 @@ not fit a host that fans every request out to ~100 providers.
 
 `HLESS_SANDBOX`:
 
-- `auto` (**default**): use the sandbox when `bwrap` is installed and a trial
+- `auto` (**default**): on a personal server (no `HLESS_SHARED`), run
+  in-process without a trial or a warning. Measured on a Debian LXC (0.4.1),
+  the sandbox took a server from about 200 MB to 350 MB idle, more after use
+  (about 100 MB is the second JVM's loaded classes and caches and cannot be
+  tuned away); that is not worth it when the only secrets at stake are the
+  owner's own. On a shared server, use the sandbox when `bwrap` is installed and a trial
   run succeeds; otherwise run in-process as before and log a `WARNING` that
   says why and how to enable it. Justification: the sandbox changes nothing the
   user sees (same engine, same data directory, same network), the

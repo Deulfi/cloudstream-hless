@@ -85,9 +85,17 @@ object EngineSandbox {
         data class Refuse(val reason: String) : Choice()
     }
 
+    /**
+     * Whether to try the sandbox at all. `auto` sandboxes only a shared server
+     * (`HLESS_SHARED`): there other people's settings are at stake, and the second
+     * JVM's ~150 MB is worth it. A personal server sandboxes only with `on`.
+     */
+    fun wanted(mode: SandboxMode, shared: Boolean): Boolean =
+        mode == SandboxMode.ON || (mode == SandboxMode.AUTO && shared)
+
     /** [failure]: why the sandbox cannot start here, or null when its trial run worked. */
-    fun choose(mode: SandboxMode, failure: String?): Choice = when {
-        mode == SandboxMode.OFF -> Choice.InProcess(null)
+    fun choose(mode: SandboxMode, shared: Boolean, failure: String?): Choice = when {
+        !wanted(mode, shared) -> Choice.InProcess(null)
         failure == null -> Choice.Sandbox
         mode == SandboxMode.ON -> Choice.Refuse("HLESS_SANDBOX=on, but the sandbox cannot start: $failure")
         else -> Choice.InProcess(

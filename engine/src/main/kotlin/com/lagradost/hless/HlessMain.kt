@@ -45,11 +45,11 @@ fun main() {
  * can (docs/linux-sandbox.md), else in this process as before.
  */
 private fun startEngine(token: String) {
-    val (detected, unavailable) = if (Config.sandbox == SandboxMode.OFF) null to null
+    val (detected, unavailable) = if (!EngineSandbox.wanted(Config.sandbox, Config.shared)) null to null
     else EngineSandbox.detect(publicEgress = !Config.extensionsLan)
     val (host, failure) = if (unavailable != null || detected == null) detected to unavailable
     else EngineSandbox.settle(detected)
-    when (val choice = EngineSandbox.choose(Config.sandbox, failure)) {
+    when (val choice = EngineSandbox.choose(Config.sandbox, Config.shared, failure)) {
         is EngineSandbox.Choice.Refuse -> {
             System.err.println("hless: ${choice.reason}")
             kotlin.system.exitProcess(1)

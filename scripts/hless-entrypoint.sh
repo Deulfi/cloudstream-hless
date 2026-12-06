@@ -32,13 +32,18 @@ if [ "$(id -u)" = 0 ] && [ "${HLESS_RUN_AS_ROOT:-false}" != true ] && id hless >
   fi
 fi
 
-# With HLESS_SANDBOX (auto by default) the addon runs the engine and its extensions
-# in a bubblewrap child JVM (docs/linux-sandbox.md). When bubblewrap can create its
+# With HLESS_SANDBOX=on, or auto (the default) with HLESS_SHARED=true, the addon runs
+# the engine and its extensions in a bubblewrap child JVM (docs/linux-sandbox.md). When bubblewrap can create its
 # namespaces here, split the heap: a third for the addon, the rest for the engine.
 # hless itself decides with a full trial run; this check only sizes the heaps.
 addon_heap=$heap
 engine_opt=""
-case "$1:$(printf %s "${HLESS_SANDBOX:-auto}" | tr 'A-Z' 'a-z')" in
+sandbox_mode=$(printf %s "${HLESS_SANDBOX:-auto}" | tr 'A-Z' 'a-z')
+case "$sandbox_mode:$(printf %s "${HLESS_SHARED:-false}" | tr 'A-Z' 'a-z')" in
+  auto:true|auto:1|auto:yes|auto:on) ;;
+  auto:*) sandbox_mode=off ;;
+esac
+case "$1:$sandbox_mode" in
   *:off|*:false|*:0|*:no) ;;
   # Only the addon starts a sandboxed engine; the engine alone keeps the whole heap.
   *HlessMainKt:*)

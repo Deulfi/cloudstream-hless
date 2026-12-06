@@ -137,15 +137,24 @@ class EngineSandboxTest {
     }
 
     @Test
-    fun `auto falls back with a warning, on refuses, off stays quiet`() {
-        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.AUTO, null))
-        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.ON, null))
-        val fallback = assertIs<EngineSandbox.Choice.InProcess>(EngineSandbox.choose(SandboxMode.AUTO, "bwrap: No permissions"))
+    fun `auto on a shared server falls back with a warning, on refuses, off stays quiet`() {
+        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.AUTO, true, null))
+        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.ON, false, null))
+        val fallback = assertIs<EngineSandbox.Choice.InProcess>(EngineSandbox.choose(SandboxMode.AUTO, true, "bwrap: No permissions"))
         assertTrue(fallback.warning!!.contains("bwrap: No permissions"))
         assertTrue(fallback.warning!!.contains("HLESS_SANDBOX=off"))
-        val refused = assertIs<EngineSandbox.Choice.Refuse>(EngineSandbox.choose(SandboxMode.ON, "not Linux"))
+        val refused = assertIs<EngineSandbox.Choice.Refuse>(EngineSandbox.choose(SandboxMode.ON, false, "not Linux"))
         assertTrue(refused.reason.contains("not Linux"))
-        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.OFF, "anything"))
+        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.OFF, true, "anything"))
+    }
+
+    @Test
+    fun `auto on a personal server runs in-process without a warning or a trial`() {
+        assertFalse(EngineSandbox.wanted(SandboxMode.AUTO, shared = false))
+        assertTrue(EngineSandbox.wanted(SandboxMode.AUTO, shared = true))
+        assertTrue(EngineSandbox.wanted(SandboxMode.ON, shared = false))
+        assertFalse(EngineSandbox.wanted(SandboxMode.OFF, shared = true))
+        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.AUTO, false, null))
     }
 
     @Test
