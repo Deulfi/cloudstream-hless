@@ -107,7 +107,8 @@ object NetworkSetup {
      * descriptor the (sandboxed, bounded) worker keeps (Remediation 5.1).
      */
     internal val connectionPool = okhttp3.ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
-    const val MAX_IDLE_CONNECTIONS = 5
+    // hless: 32, not 5: here one process serves all extensions.
+    const val MAX_IDLE_CONNECTIONS = 32
     const val KEEP_ALIVE_SECONDS = 30L
 
     private fun rebuild(base: OkHttpClient, dns: okhttp3.Dns?, settings: NetworkSettings): OkHttpClient =

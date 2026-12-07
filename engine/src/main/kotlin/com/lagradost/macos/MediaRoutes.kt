@@ -161,7 +161,7 @@ internal fun Route.mediaRoutes() {
             return@get
         }
 
-        val home: HomePageDto = ProviderExecutor.loadHome(provider, page)
+        val home: HomePageDto = call.withConnectionCancellation { ProviderExecutor.loadHome(provider, page) }
         val failure = home.failures.firstOrNull()
         if (home.outcome == "failure" && failure != null) call.respond(HttpStatusCode.fromValue(OperationFailures.status(failure)),
             ErrorResponseDto(failure.publicMessage, failure = failure))
@@ -198,7 +198,7 @@ internal fun Route.mediaRoutes() {
         }
 
         val refresh = call.request.queryParameters["refresh"] == "1"
-        val details = try { ProviderExecutor.loadDetails(provider, url, refresh) }
+        val details = try { call.withConnectionCancellation { ProviderExecutor.loadDetails(provider, url, refresh) } }
         catch (failure: OperationException) {
             call.respond(HttpStatusCode.fromValue(OperationFailures.status(failure.failure)),
                 ErrorResponseDto(failure.failure.publicMessage, failure = failure.failure))

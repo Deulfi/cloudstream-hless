@@ -1,38 +1,21 @@
 # Open issues
 
-Left over from the efficiency review of 2026-12-07. Roughly in order of benefit.
+## Sites (checked 2026-12-07; nothing hless can fix)
 
-## Stream lists
+The extensions come from [GermanProviders](https://github.com/Bnyro/GermanProviders). Providers
+that keep failing are asked last and not waited for.
 
-- [ ] **Show links as they are found.** The addon waits until a provider's slowest hoster is
-      done (up to 25 s). The engine's `/links/stream` delivers each link as it is found;
-      `StreamServiceImpl.runProvider` could publish them one by one.
-- [ ] **Next-episode preload is mostly wasted.** The result lives 5 minutes (`TASK_TTL`; the
-      engine's links 3), long before the episode ends. Either preload later or preload only
-      the page (details), not the links. Check whether Stremio itself asks for the next
-      episode: that request then preloads the one after it, too.
-- [ ] **Abandoned details and home page calls keep running in the engine.** `/details` and
-      `/home` are not wrapped in `withConnectionCancellation`. (Searches and links are fine.)
-      Needs a change in the synced engine code.
-- [ ] **Known matches queue for a search place.** `gated { resolveData(...) }` also holds the
-      search gate for a cached match and its details call.
+- [ ] Aniworld: the site was rebuilt and the old search address is gone. A rewrite is waiting
+      there as pull request 33; hless installs it by itself once it is released.
+- [ ] Serienstream: delivers for a while, then stops forwarding to the hosters and hands over
+      to its own web page, which carries a captcha (Turnstile). Probably after too many requests.
+- [ ] PlutoTV (search and catalogs) and SpiegelTv: the sites' answers lack fields the
+      extensions insist on.
+- [ ] Welt: the site refuses the search (403).
+- [ ] KinoKing: lists films but mostly has no links for them.
 
-## Sites (seen on the test server)
+## Decided against (2026-12-07)
 
-- [ ] Aniworld and Welt searches fail every time with `network_failure`, SpiegelTv and
-      PlutoTV often. Before, this looked like "not found".
-- [ ] KinoKing finds nearly every film but rarely delivers links for it (`provider_no_data`);
-      series work at times.
-- [ ] Serienstream: no links on 2026-12-07 after some test runs (`provider_no_data`; 0.4.4 too).
-      Perhaps the site limits repeated requests.
-- [ ] The PlutoTV catalogs always fail.
-
-## Small
-
-- [ ] The engine's connection pool keeps 5 idle connections for all extensions together
-      (meant for one process per extension), so they reconnect often. Cost not measured.
-- [ ] Several Cloudflare challenges for the same host are solved one by one, and the cookies
-      are kept only 5 minutes.
-- [ ] MediaFlow: one request per link to seal its URL.
-- [ ] `client.providers()` is fetched for every stream request, although `AddonServer` has a
-      `ProviderCache`; the statistics are parsed again inside the sort (`order`).
+- Sealing all MediaFlow URLs with one request: they are sealed in parallel and remembered for
+  6 hours, so there is little to gain.
+- Caching the provider list for stream requests: a whole cached answer takes 13-25 ms.

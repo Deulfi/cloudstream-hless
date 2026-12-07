@@ -12,6 +12,7 @@ import com.lagradost.macos.models.RepositoryDto
 import com.lagradost.macos.models.SearchResultDto
 import com.lagradost.macos.models.SolvePendingDto
 import com.lagradost.macos.models.StreamLinkDto
+import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
@@ -48,7 +49,17 @@ class StreamServiceImplTest {
         private val fail: Set<String> = emptySet(),
         private val searchDelayMs: Map<String, Long> = emptyMap(),
         private val resultType: String = "Movie",
+        /** Links told one by one, each after this many milliseconds; then the call fails if the provider is in [fail]. */
+        private val trickleMs: Map<String, List<Long>> = emptyMap(),
     ) : EngineClient {
+        override suspend fun linksAsFound(
+            providerId: String, data: String, budgetMs: Long, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit,
+        ) {
+            val waits = trickleMs[providerId] ?: return super.linksAsFound(providerId, data, budgetMs, onSubtitle, onLink)
+            links.getValue(providerId).zip(waits).forEach { (link, wait) -> delay(wait); onLink(link) }
+            if (providerId in fail) throw IllegalStateException("cut short")
+        }
+
         val linkCalls = ConcurrentHashMap<String, Int>()
         val linkData = java.util.concurrent.ConcurrentLinkedQueue<String>()
         /** (provider, nanoTime) of each search, in the order the searches began. */
@@ -457,7 +468,54 @@ class StreamServiceImplTest {
     }
 
     @Test
-    fun `after an episode the providers that delivered it start on the next one`() = runBlocking {
+    fun `links are shown without waiting for the slow hoster of the same provider`() = runBlocking {
+        val stats = freshStats()
+        settle(stats, "a", SearchOutcome.HIT)
+        val fake = FakeClient(
+            providers = listOf(provider("a")),
+            links = mapOf("a" to listOf(link("https://a.example/1"), link("https://a.example/2"))),
+            trickleMs = mapOf("a" to listOf(100L, 3_000L)),
+        )
+        val service = service(fake, deadlineMs = 20_000, minWaitMs = 300, quietMs = 300, stats = stats)
+        val started = System.currentTimeMillis()
+        val first = service.streams("movie", "tt0000060", Settings())
+        assertTrue(System.currentTimeMillis() - started < 2_500)
+        assertEquals(listOf("https://a.example/1"), first.streams.map { it.url })
+        assertEquals(1, first.loading)
+        delay(3_300)
+        assertEquals(2, service.streams("movie", "tt0000060", Settings()).streams.size)
+    }
+
+    @Test
+    fun `links found before a provider fails are kept and count as delivered`() = runBlocking {
+        val stats = freshStats()
+        val fake = FakeClient(
+            providers = listOf(provider("a")), links = mapOf("a" to listOf(link("https://a.example/1"))),
+            trickleMs = mapOf("a" to listOf(10L)), fail = setOf("a"),
+        )
+        val result = service(fake, stats = stats).streams("movie", "tt0000061", Settings())
+        assertEquals(1, result.streams.size)
+        assertTrue(result.complete)
+        assertEquals(1, stats.counts("a").hits)
+        assertEquals(0, stats.counts("a").fails)
+    }
+
+    @Test
+    fun `a provider whose page is known does not queue for a search place`() = runBlocking {
+        val matches = freshMatches()
+        matches.store("tt0000062", "known", "https://known/page")
+        val stuck = (1..6).map { provider("stuck$it") }
+        val fake = FakeClient(
+            providers = stuck + provider("known"),
+            searchDelayMs = stuck.associate { it.providerId to 60_000L },
+            links = mapOf("known" to listOf(link("https://known.example/stream"))),
+        )
+        val service = service(fake, deadlineMs = 3_000, minWaitMs = 300, quietMs = 300, gateHoldMs = 60_000, matches = matches)
+        assertEquals(1, service.streams("movie", "tt0000062", Settings()).streams.size)
+    }
+
+    @Test
+    fun `after an episode only the page of the next one is looked up`() = runBlocking {
         val episodes = DetailsDto(
             provider = "a", url = "u", name = "Show", type = "TvSeries",
             episodes = listOf(EpisodeDto(data = "ep1", season = 1, episode = 1), EpisodeDto(data = "ep2", season = 1, episode = 2)),
@@ -470,8 +528,7 @@ class StreamServiceImplTest {
         val service = service(fake, prefetch = true)
         service.streams("series", "tt0000035:1:1", Settings())
         delay(1_500)
-        assertEquals(listOf("ep1", "ep2"), fake.linkData.toList())
-        // opening the next episode now finds it ready: no new link call
+        assertEquals(listOf("ep1"), fake.linkData.toList())
         val next = service.streams("series", "tt0000035:1:2", Settings())
         assertEquals(1, next.streams.size)
         assertEquals(2, fake.linkData.size)

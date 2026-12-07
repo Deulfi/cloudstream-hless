@@ -1,8 +1,10 @@
 package com.lagradost.hless
 
-import com.lagradost.macos.models.LinksResponseDto
+import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.ProviderInfoDto
+import com.lagradost.macos.models.SearchResultDto
 import com.lagradost.macos.models.StreamLinkDto
+import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -67,12 +69,16 @@ class StreamServiceImpl(
         /** Tasks whose search must be over before this one searches (the dormant providers wait for the useful ones). */
         val startAfter: List<ProviderTask> = emptyList(),
     ) {
-        /** The latest published links (first without facts, then probed). */
+        /** The links found so far (first without facts, then probed). */
         @Volatile var result: ProviderResult? = null
         @Volatile var lastActivityAt: Long = startedAt
         /** The provider has the title and is fetching or probing its links: worth waiting for. */
         @Volatile var matched: Boolean = false
-        /** search, links, probe or done; for the log only. */
+        /** Links whose probe is still running. */
+        @Volatile var probing: Int = 0
+        /** Has links to show, all probed: its slower hosters are taken when they come, not waited for. */
+        val showable: Boolean get() = hasLinks && probing == 0
+        /** search, links, probe or done. */
         @Volatile var phase: String = "search"
         /** 0 while running. */
         @Volatile var finishedAt: Long = 0L
@@ -182,6 +188,7 @@ class StreamServiceImpl(
         val page = rank.order.withIndex().associate { it.value.lowercase() to it.index }
         fun position(provider: ProviderInfoDto) = page[provider.name.lowercase()] ?: Int.MAX_VALUE
         val langs = rank.langs.map { it.lowercase() }.toSet()
+        val hits = if (rank.smart) providers.associate { it.name to stats.counts(it.name).hits } else emptyMap()
         val classified = providers.map { p ->
             var u = if (rank.smart) stats.classify(p.name) else Usefulness.UNKNOWN
             // A provider in a language the person did not pick goes last, unless it has delivered lately.
@@ -191,7 +198,7 @@ class StreamServiceImpl(
         return classified.sortedWith(
             compareBy<Pair<ProviderInfoDto, Usefulness>>(
                 { it.second.ordinal },
-                { if (rank.smart) -stats.counts(it.first.name).hits else 0 },
+                { -(hits[it.first.name] ?: 0) },
                 { position(it.first) },
             ),
         )
@@ -237,9 +244,9 @@ class StreamServiceImpl(
     }
 
     /**
-     * After an episode: the providers that just delivered it start on the next one, so that
-     * its streams are usually ready when it is opened. Only those providers (the match cache
-     * already knows their page, so it costs details and links), and not under load.
+     * After an episode: the providers that just delivered it look up the next one's page, which
+     * is remembered (on sites that list every episode by itself this saves a search). Not its
+     * links: they expire within minutes, long before the episode is over. Not under load.
      */
     private fun prefetchNext(type: String, id: StremioId, info: TitleInfo, answered: List<ProviderTask>) {
         val imdb = id.imdb ?: return
@@ -250,8 +257,18 @@ class StreamServiceImpl(
         if (delivered.isEmpty()) return
         val next = id.copy(episode = episode + 1)
         val titleKey = "$type/$imdb:$season:${episode + 1}"
-        scope.launch {
-            for (task in delivered) taskFor(titleKey, task.info, task.usefulness, type, next, info)
+        for (task in delivered) {
+            val providerId = task.info.providerId
+            if (tasks.containsKey("$titleKey|$providerId")) continue
+            scope.launch {
+                try {
+                    withSearchPlace { resolveData(it, providerId, type, next, info, timeoutMs = 20_000, cache = matches) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // only a preparation; the request for the episode itself will tell
+                }
+            }
         }
     }
 
@@ -291,22 +308,50 @@ class StreamServiceImpl(
         return chosen
     }
 
-    /** Holds a search place for at most [gateHoldMs]. */
-    private suspend fun <T> gated(block: suspend () -> T): T = coroutineScope {
-        searchGate.acquire()
-        val released = AtomicBoolean(false)
-        fun release() {
-            if (released.compareAndSet(false, true)) searchGate.release()
-        }
-        val timer = launch {
-            delay(gateHoldMs)
-            release()
-        }
+    /**
+     * Runs [block] with a client that queues for a search place at its first search and keeps it
+     * for the following ones, for at most [gateHoldMs] and not for the details. A provider whose
+     * page is already known never queues.
+     */
+    private suspend fun <T> withSearchPlace(block: suspend (EngineClient) -> T): T = coroutineScope {
+        val place = SearchPlace(this)
         try {
-            block()
+            block(place)
         } finally {
-            timer.cancel()
+            place.release()
+        }
+    }
+
+    private inner class SearchPlace(private val scope: CoroutineScope) : EngineClient by client {
+        private var asked = false
+        private var timer: Job? = null
+        private val held = AtomicBoolean(false)
+
+        override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
+            if (!asked) {
+                asked = true
+                searchGate.acquire()
+                held.set(true)
+                timer = scope.launch {
+                    delay(gateHoldMs)
+                    giveBack()
+                }
+            }
+            return client.search(providerId, query, timeoutMs)
+        }
+
+        override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto {
             release()
+            return client.details(providerId, url, timeoutMs)
+        }
+
+        fun release() {
+            timer?.cancel()
+            giveBack()
+        }
+
+        private fun giveBack() {
+            if (held.compareAndSet(true, false)) searchGate.release()
         }
     }
 
@@ -333,8 +378,8 @@ class StreamServiceImpl(
         }
         try {
             withTimeout(PROVIDER_TIMEOUT_MS) {
-                val data = gated {
-                    resolveData(client, provider.providerId, type, parsedId, info, timeoutMs = 20_000, cache = matches) {
+                val data = withSearchPlace { placed ->
+                    resolveData(placed, provider.providerId, type, parsedId, info, timeoutMs = 20_000, cache = matches) {
                         // Having the title is not enough: what counts is whether links come of it.
                         if (it == SearchOutcome.HIT) found = true else record(it)
                     }
@@ -346,13 +391,8 @@ class StreamServiceImpl(
                 task.matched = true
                 task.phase = "links"
                 task.lastActivityAt = clock()
-                val response = semaphore.withPermit { client.links(provider.providerId, data, budgetMs = 25_000) }
-                record(if (response.links.isEmpty()) SearchOutcome.FAIL else SearchOutcome.HIT)
-                response.links.map { it.source }.distinct().forEach(stats::noteHoster)
-                // Publish the links at once, so a slow probe never costs a stream at the deadline.
-                task.phase = "probe"
-                publish(task, response.links.map { Item(it) }, response)
-                publish(task, probeAll(response.links), response)
+                fetchLinks(task, data) { record(SearchOutcome.HIT) }
+                if (!task.hasLinks) record(SearchOutcome.FAIL)
             }
         } catch (e: TimeoutCancellationException) {
             record(SearchOutcome.FAIL)
@@ -370,9 +410,46 @@ class StreamServiceImpl(
         }
     }
 
-    private fun publish(task: ProviderTask, items: List<Item>, response: LinksResponseDto) {
-        task.result = ProviderResult(task.provider, items, response.subtitles)
-        task.lastActivityAt = clock()
+    /** Publishes every link the moment it is found, and again once it is probed. [onFirst]: the provider delivers. */
+    private suspend fun fetchLinks(task: ProviderTask, data: String, onFirst: () -> Unit) = coroutineScope {
+        val items = ArrayList<Item>()
+        val subtitles = ArrayList<SubtitleDto>()
+        fun publish() {
+            task.result = ProviderResult(task.provider, items.sortedByDescending { it.link.quality }, subtitles.toList())
+            task.lastActivityAt = clock()
+        }
+        val onSubtitle = { subtitle: SubtitleDto ->
+            synchronized(items) {
+                subtitles += subtitle
+                if (items.isNotEmpty()) publish()
+            }
+        }
+        try {
+            semaphore.withPermit { client.linksAsFound(task.provider.id, data, budgetMs = 25_000, onSubtitle) { link ->
+                val (index, newHoster) = synchronized(items) {
+                    val new = items.none { it.link.source == link.source }
+                    items += Item(link)
+                    task.probing++
+                    publish()
+                    items.lastIndex to new
+                }
+                if (index == 0) onFirst()
+                if (newHoster) stats.noteHoster(link.source)
+                launch {
+                    val facts = withTimeoutOrNull(PROBE_BUDGET_MS) { prober.probe(link) }
+                    synchronized(items) {
+                        items[index] = Item(link, facts)
+                        task.probing--
+                        publish()
+                    }
+                }
+            } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!task.hasLinks) throw e   // cut short: what was found still counts
+        }
+        task.phase = "probe"
     }
 
     /** Probes every link at once; a probe that takes longer than [PROBE_BUDGET_MS] (queueing included) is given up on. */
@@ -387,7 +464,8 @@ class StreamServiceImpl(
      *  3. the deadline passed; or
      *  4. the minimum wait passed, at least one provider has links, no provider that
      *     usually delivers is still working, none that already found the title is
-     *     still fetching its links (one that keeps failing does not count), and nothing has happened for the quiet period.
+     *     still fetching its links (one that keeps failing does not count, nor one that
+     *     already has probed links to show), and nothing has happened for the quiet period.
      * Returns whether every provider is done.
      */
     private suspend fun settle(wanted: List<ProviderTask>, relevant: List<ProviderTask>, started: Long): Boolean {
@@ -400,8 +478,8 @@ class StreamServiceImpl(
                 // An empty answer helps nobody: keep waiting a while for the first link.
                 if (wanted.any { it.hasLinks } || elapsed >= deadlineMs + emptyWaitMs) return false
             }
-            val likelyWorking = relevant.any { it.usefulness == Usefulness.LIKELY && it.finishedAt == 0L }
-            val working = relevant.any { it.matched && !it.failing && it.finishedAt == 0L }
+            val likelyWorking = relevant.any { it.usefulness == Usefulness.LIKELY && it.finishedAt == 0L && !it.showable }
+            val working = relevant.any { it.matched && !it.failing && it.finishedAt == 0L && !it.showable }
             if (!likelyWorking && !working && elapsed >= minWaitMs && relevant.any { it.hasLinks } &&
                 now - relevant.maxOf { it.lastActivityAt } >= quietMs
             ) return false

@@ -55,7 +55,7 @@ interface StreamService {
  */
 class ServerInfo(val mediaflow: Boolean = false, val publicUrl: String? = null, val shared: Boolean = false)
 
-const val ADDON_VERSION: String = "0.4.5"
+const val ADDON_VERSION: String = "0.4.6"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the

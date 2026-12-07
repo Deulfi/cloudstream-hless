@@ -63,7 +63,8 @@ object SolveBridge {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CookieEntry>?): Boolean = size > 128
     }
     private const val SOLVE_TIMEOUT_MS = 90_000L
-    private const val COOKIE_LIFETIME_MS = 5 * 60_000L
+    // hless: 30 minutes, not 5. A clearance that ended earlier is challenged and solved again.
+    private const val COOKIE_LIFETIME_MS = 30 * 60_000L
     private const val MAX_PENDING = 32
 
     fun newTask(targetUrl: String, userAgent: String? = null, shared: Boolean = true): PendingTask = synchronized(pending) {

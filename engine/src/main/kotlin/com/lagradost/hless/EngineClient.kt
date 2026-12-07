@@ -5,6 +5,7 @@ import com.lagradost.macos.models.HealthDto
 import com.lagradost.macos.models.HomePageDto
 import com.lagradost.macos.models.LinksRequestDto
 import com.lagradost.macos.models.LinksResponseDto
+import com.lagradost.macos.models.LinksStreamEventDto
 import com.lagradost.macos.models.PluginDto
 import com.lagradost.macos.models.PluginInstallRequestDto
 import com.lagradost.macos.models.ProviderInfoDto
@@ -16,6 +17,8 @@ import com.lagradost.macos.models.SearchResultDto
 import com.lagradost.macos.models.SearchStreamEventDto
 import com.lagradost.macos.models.SolveCallbackRequestDto
 import com.lagradost.macos.models.SolvePendingDto
+import com.lagradost.macos.models.StreamLinkDto
+import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -27,6 +30,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.util.concurrent.TimeUnit
 
 /** A non-2xx engine response. [code] comes from the JSON body when present. */
@@ -57,6 +61,22 @@ interface EngineClient {
 
     /** [budgetMs] is clamped to 1000..45000, the engine's valid range. */
     suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto
+
+    /**
+     * [links], telling each link and subtitle the moment its hoster is done (from any thread, but
+     * one at a time). The default tells them all at the end.
+     */
+    suspend fun linksAsFound(
+        providerId: String,
+        data: String,
+        budgetMs: Long,
+        onSubtitle: (SubtitleDto) -> Unit,
+        onLink: (StreamLinkDto) -> Unit,
+    ) {
+        val response = links(providerId, data, budgetMs)
+        response.subtitles.forEach(onSubtitle)
+        response.links.forEach(onLink)
+    }
 
     suspend fun repos(timeoutMs: Long = 30_000): List<RepositoryDto>
 
@@ -178,6 +198,36 @@ class OkHttpEngineClient(
         }
     }
 
+    override suspend fun linksAsFound(
+        providerId: String,
+        data: String,
+        budgetMs: Long,
+        onSubtitle: (SubtitleDto) -> Unit,
+        onLink: (StreamLinkDto) -> Unit,
+    ) {
+        val budget = budgetMs.coerceIn(1_000L, 45_000L)
+        val body = json.encodeToString(LinksRequestDto(plugin = providerId, data = data, budgetMs = budget))
+        exchange("POST", "/links/stream", body = body, timeoutMs = budget + 5_000) { response ->
+            readLinks(generateSequence { response.body.source().readUtf8Line() }, onSubtitle, onLink)
+        }
+    }
+
+    /** One JSON event per line, closed by `done`. Links already told stay valid when it throws. */
+    internal fun readLinks(lines: Sequence<String>, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit) {
+        for (line in lines) {
+            if (line.isBlank()) continue
+            val event = json.decodeFromString<LinksStreamEventDto>(line)
+            event.subtitle?.let(onSubtitle)
+            event.link?.let(onLink)
+            if (event.type == "error" || event.type == "done" && event.outcome == "failure") {
+                val failure = event.failures.firstOrNull()
+                throw EngineException(502, failure?.code, failure?.publicMessage ?: event.error ?: "no links")
+            }
+            if (event.type == "done") return
+        }
+        throw EngineException(502, null, "links were cut short")
+    }
+
     override suspend fun repos(timeoutMs: Long): List<RepositoryDto> =
         request("GET", "/repos", timeoutMs = timeoutMs) {
             json.decodeFromString<List<RepositoryDto>>(it)
@@ -273,6 +323,17 @@ class OkHttpEngineClient(
         timeoutMs: Long,
         auth: Boolean = true,
         decode: (String) -> T,
+    ): T = decode(exchange(method, path, query, body, timeoutMs, auth) { it.body.string() })
+
+    /** [read] gets a successful response on OkHttp's thread, while it may still be arriving. */
+    private suspend fun <T> exchange(
+        method: String,
+        path: String,
+        query: (HttpUrl.Builder) -> Unit = {},
+        body: String? = null,
+        timeoutMs: Long,
+        auth: Boolean = true,
+        read: (Response) -> T,
     ): T {
         val url = base.newBuilder()
             .encodedPath(path)
@@ -286,18 +347,21 @@ class OkHttpEngineClient(
         while (true) {
             val call = httpClient.newCall(builder.build())
             call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
-            val (status, text) = call.await { it.code to it.body.string() }
-            when {
-                status in 200..299 -> return decode(text)
-                // 429: the engine's rate limiter refused; wait and retry, at most 3 times.
-                status == 429 && retries < 3 -> {
-                    retries++
-                    delay(250)
+            // Null: 429, the engine's rate limiter refused; wait and retry, at most 3 times.
+            val answer = call.await { response ->
+                when {
+                    response.isSuccessful -> Answer(read(response))
+                    response.code == 429 && retries < 3 -> null
+                    else -> throw parseError(response.code, response.body.string())
                 }
-                else -> throw parseError(status, text)
             }
+            if (answer != null) return answer.value
+            retries++
+            delay(250)
         }
     }
+
+    private class Answer<T>(val value: T)
 
     internal fun parseError(status: Int, body: String): EngineException {
         val obj = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject
