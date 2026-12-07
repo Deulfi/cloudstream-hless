@@ -14,6 +14,7 @@ fun main() {
         .also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }
     startEngine(token)
+    IdleMemory.start()
 
     val client = OkHttpEngineClient("http://127.0.0.1:${Config.enginePort}", token)
     val titles = TitleSource()

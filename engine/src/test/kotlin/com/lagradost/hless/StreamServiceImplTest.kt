@@ -415,6 +415,26 @@ class StreamServiceImplTest {
     }
 
     @Test
+    fun `a provider that finds titles but never delivers is no longer waited for`() = runBlocking {
+        val stats = freshStats()
+        settle(stats, "hollow", SearchOutcome.HIT, 5)
+        val fake = FakeClient(
+            providers = listOf(provider("hollow"), provider("quick")),
+            linksDelayMs = mapOf("hollow" to 2_000L),
+            links = mapOf("quick" to listOf(link("https://quick.example/stream"))),
+            fail = setOf("hollow"),
+        )
+        val service = service(fake, deadlineMs = 20_000, minWaitMs = 300, quietMs = 300, stats = stats)
+        val took = (1..4).map {
+            val started = System.currentTimeMillis()
+            service.streams("movie", "tt000005$it", Settings())
+            System.currentTimeMillis() - started
+        }
+        assertTrue(took.take(3).all { it >= 1_900 }, "$took")
+        assertTrue(took[3] < 1_500, "$took")
+    }
+
+    @Test
     fun `a partial answer says how many providers are still loading, and what a filter hid`() = runBlocking {
         val fake = FakeClient(
             providers = listOf(provider("slow"), provider("quick")),

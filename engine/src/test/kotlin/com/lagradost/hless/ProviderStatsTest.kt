@@ -47,6 +47,31 @@ class ProviderStatsTest {
     }
 
     @Test
+    fun `three failures since the last hit end the waiting, the next hit restores it`() {
+        val s = stats()
+        repeat(5) { s.record("A", SearchOutcome.HIT) }
+        repeat(2) { s.record("A", SearchOutcome.FAIL) }
+        s.record("A", SearchOutcome.MISS)
+        assertEquals(Usefulness.LIKELY, s.classify("A"))
+        s.record("A", SearchOutcome.FAIL)
+        assertEquals(Usefulness.UNKNOWN, s.classify("A"))
+        assertEquals(true, s.isFailing("A"))
+        s.record("A", SearchOutcome.HIT)
+        assertEquals(Usefulness.LIKELY, s.classify("A"))
+        assertEquals(false, s.isFailing("A"))
+    }
+
+    @Test
+    fun `a provider that fails more often than it delivers is not waited for`() {
+        val s = stats()
+        repeat(2) { s.record("A", SearchOutcome.FAIL) }
+        s.record("A", SearchOutcome.HIT)
+        assertEquals(Usefulness.UNKNOWN, s.classify("A"))
+        s.record("A", SearchOutcome.HIT)
+        assertEquals(Usefulness.LIKELY, s.classify("A"))
+    }
+
+    @Test
     fun `a hit older than thirty days no longer makes a provider likely`() {
         val s = stats()
         s.record("A", SearchOutcome.HIT)

@@ -1,8 +1,6 @@
 package com.lagradost.hless
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -124,6 +122,7 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.SECONDS)
         .dns(PublicOnlyDns(allowPrivate = allowPrivate))
+        .dispatcher(dispatcher(total = 64, perHost = 16))
         .build()
 
     override suspend fun fetch(
@@ -132,44 +131,45 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         headers: Map<String, String>,
         maxBytes: Int,
         range: String?,
-    ): ProbeResponse? = withContext(Dispatchers.IO) {
+    ): ProbeResponse? {
         val progress = CallProgress()
         val callClient = client.newBuilder().eventListener(progress).build()
+        // The class name only: the message of a network exception can carry the URL.
+        fun failed(e: Exception) {
+            val host = url.toHttpUrlOrNull()?.host ?: "?"
+            RateLimitedLog.log("probe-failed:$host", "hless: probe failed host=$host: ${e.javaClass.simpleName}, ${progress.describe()}")
+        }
         try {
-            var current: HttpUrl = url.toHttpUrlOrNull() ?: return@withContext null
+            var current: HttpUrl = url.toHttpUrlOrNull() ?: return null
             val origin = current
             var sent = sanitizeProbeHeaders(headers)
             repeat(MAX_REDIRECTS + 1) {
-                if (current.scheme != "http" && current.scheme != "https") return@withContext null
-                if (!allowPrivate && isIpLiteral(current.host) && !isPublicAddress(InetAddress.getByName(current.host))) {
-                    return@withContext null
-                }
+                if (current.scheme != "http" && current.scheme != "https") return null
+                if (!allowPrivate && isIpLiteral(current.host) && !isPublicAddress(InetAddress.getByName(current.host))) return null
                 val builder = Request.Builder().url(current).method(method, null)
                 for ((name, value) in sent) builder.header(name, value)
                 if (!sent.keys.any { it.equals("User-Agent", ignoreCase = true) }) builder.header("User-Agent", DEFAULT_AGENT)
                 if (range != null) builder.header("Range", range)
-                callClient.newCall(builder.build()).execute().use { response ->
-                    val location = response.header("Location")
-                    if (response.code in REDIRECTS && location != null) {
-                        current = current.resolve(location) ?: return@withContext null
-                        // The link's credentials are for its own site: a redirect elsewhere does not get them.
-                        if (!sameOrigin(origin, current)) sent = withoutCredentials(sent)
-                        return@use
-                    }
-                    val body = if (method == "HEAD") ByteArray(0) else response.body?.byteStream()?.readNBytes(maxBytes) ?: ByteArray(0)
+                val response = callClient.newCall(builder.build()).await { response ->
                     val seen = LinkedHashMap<String, String>()
                     for (name in response.headers.names()) seen[name.lowercase()] = response.header(name).orEmpty()
-                    return@withContext ProbeResponse(response.code, seen, body)
+                    val redirect = response.code in REDIRECTS && "location" in seen
+                    val body = if (method == "HEAD" || redirect) ByteArray(0) else response.body.byteStream().readNBytes(maxBytes)
+                    ProbeResponse(response.code, seen, body)
                 }
+                val location = response.headers["location"]
+                if (response.status !in REDIRECTS || location == null) return response
+                current = current.resolve(location) ?: return null
+                // The link's credentials are for its own site: a redirect elsewhere does not get them.
+                if (!sameOrigin(origin, current)) sent = withoutCredentials(sent)
             }
-            null
+            return null
         } catch (e: CancellationException) {
+            failed(e)   // usually the probe's time limit
             throw e
         } catch (e: Exception) {
-            // The class name only: the message of a network exception can carry the URL.
-            val host = url.toHttpUrlOrNull()?.host ?: "?"
-            RateLimitedLog.log("probe-failed:$host", "hless: probe failed host=$host: ${e.javaClass.simpleName}, ${progress.describe()}")
-            null
+            failed(e)
+            return null
         }
     }
 

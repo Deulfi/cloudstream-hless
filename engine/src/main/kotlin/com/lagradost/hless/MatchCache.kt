@@ -30,6 +30,8 @@ class JsonFileStore(
     private val maxAgeMs: Long = TimeUnit.DAYS.toMillis(31),
     /** Write the file on a background thread, so a request never waits for the disk. */
     private val background: Boolean = true,
+    /** The same for entries whose value is null ("not there"), which expire much sooner. */
+    private val nullMaxAgeMs: Long = maxAgeMs,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val data = ConcurrentHashMap<String, JsonElement>()
@@ -60,7 +62,10 @@ class JsonFileStore(
 
     /** Drops entries that no cache reads any more (expired ones were only ever ignored, never removed). */
     private fun sweep(now: Long) {
-        data.entries.removeIf { ageOf(it.value, now) > maxAgeMs }
+        data.entries.removeIf {
+            val empty = (it.value as? JsonObject)?.get("value") === JsonNull
+            ageOf(it.value, now) > (if (empty) nullMaxAgeMs else maxAgeMs)
+        }
     }
 
     fun get(key: String): JsonElement? = data[key]
@@ -131,7 +136,7 @@ class JsonFileStore(
 
 /**
  * Cache of resolved /links data per (imdb, providerId).
- * Hits last 30 days, misses 10 minutes.
+ * Hits last 30 days, misses 10 minutes; "this site does not have the series at all" lasts 3 hours.
  */
 class MatchCache(
     private val store: JsonFileStore,
@@ -143,13 +148,13 @@ class MatchCache(
         data object Absent : Entry()
     }
 
-    fun lookup(imdb: String, providerId: String): Entry {
+    fun lookup(imdb: String, providerId: String, missTtl: Long = MISS_TTL): Entry {
         val stored = store.get(key(imdb, providerId)) as? JsonObject ?: return Entry.Absent
         val at = stored.get("at")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
         val age = clock() - at
         val value = stored.get("value")
         return when {
-            value == null || value === JsonNull -> if (age < MISS_TTL) Entry.Miss(at) else Entry.Absent
+            value == null || value === JsonNull -> if (age < missTtl) Entry.Miss(at) else Entry.Absent
             age < HIT_TTL -> Entry.Hit(value.jsonPrimitive.content, at)
             else -> Entry.Absent
         }
@@ -168,6 +173,7 @@ class MatchCache(
     companion object {
         private val HIT_TTL = TimeUnit.DAYS.toMillis(30)
         private val MISS_TTL = TimeUnit.MINUTES.toMillis(10)
+        val SERIES_MISS_TTL = TimeUnit.HOURS.toMillis(3)
     }
 }
 
@@ -175,7 +181,7 @@ class MatchCache(
 object HlessStores {
     private val dataDir: File by lazy { File(CloudDirs.home, "hless") }
 
-    val matchStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "matches.json")) }
+    val matchStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "matches.json"), nullMaxAgeMs = MatchCache.SERIES_MISS_TTL) }
     val titleStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "titles.json")) }
     val kitsuStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "kitsu.json")) }
     val statsStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "stats.json")) }

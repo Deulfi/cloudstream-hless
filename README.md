@@ -153,6 +153,19 @@ configuration page overrides them per installed link.
 | `HLESS_EXTENSION_UPDATES` | `true` | The engine updates installed extensions from their repositories by itself. `false` keeps the installed versions until you update them (fewer surprises, no fixes). |
 | `HLESS_RUN_AS_ROOT` | `false` | The image's launcher gives the data directory to the `hless` user and drops root; `true` keeps root. |
 
+## Good to know: DNS rate limits
+
+Opening a title looks up dozens of host names within a second. A DNS server that
+limits queries per client drops some of them, and every dropped one costs about
+5 seconds: slow stream lists, missing sizes, providers that "time out". AdGuard
+Home limits clients to 20 queries a second by default.
+
+Put the address of the machine or container that runs hless on the allowlist
+(AdGuard Home: *Settings → DNS settings → Rate limiting allowlist*), or raise the
+limit. With Docker on a normal bridge network that is the Docker host's address. A
+sign of this in the log is a failed probe that got no further than the lookup:
+`hless: probe failed host=…: … call@0 dns@7 now@3001`.
+
 ## Hosting for several people
 
 Hless was written for one household, but every preference lives in the person's

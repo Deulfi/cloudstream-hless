@@ -5,8 +5,10 @@ import com.lagradost.macos.models.SearchResultDto
 
 private val defaultCache = MatchCache(HlessStores.matchStore)
 
-/** A search that took this long and found nothing probably failed; do not cache it as a miss. */
-private const val SLOW_SEARCH_MS = 6_000L
+/** After a failed search that took this long, the second name is not tried: the site is blocked or down. */
+private const val SLOW_SEARCH_MS = 3_000L
+
+private const val NO_DATA = "provider_no_data"
 
 /**
  * Resolves the /links data string for one (provider, title), 2d step 3:
@@ -20,7 +22,9 @@ private const val SLOW_SEARCH_MS = 6_000L
  *
  * A film whose details page gives another year is a miss, too.
  *
- * Network failures are not stored as misses; a details 404 / provider_no_data
+ * A series that the site does not list at all is remembered for every episode.
+ *
+ * Failed searches are not stored as misses; a details 404 / provider_no_data
  * forgets the cached url.
  */
 suspend fun resolveData(
@@ -45,17 +49,19 @@ suspend fun resolveData(
     val episodeKey = "$key:S${season}E$episode"
     var kind = EntryKind.SERIES
     var matchName: String? = null
-    var cached: MatchCache.Entry = cache.lookup(key, providerId)
+    // Misses for the whole series are written only by a search that was sure (see below), so they last longer.
+    var cached: MatchCache.Entry =
+        if (perEntry) cache.lookup(key, providerId, MatchCache.SERIES_MISS_TTL) else cache.lookup(key, providerId)
     if (perEntry) {
-        // An old whole-series miss says nothing about per-episode entries.
-        if (cached is MatchCache.Entry.Miss) cached = MatchCache.Entry.Absent
-        if (cached is MatchCache.Entry.Absent) {
+        // A known page of the season or episode counts for more than a series-wide miss.
+        if (cached !is MatchCache.Entry.Hit) {
             val s1 = cache.lookup(seasonKey, providerId)
             if (s1 is MatchCache.Entry.Hit) { cached = s1; kind = EntryKind.SEASON }
         }
-        if (cached is MatchCache.Entry.Absent) {
+        if (cached !is MatchCache.Entry.Hit) {
             val e1 = cache.lookup(episodeKey, providerId)
-            if (e1 is MatchCache.Entry.Hit) { cached = e1; kind = EntryKind.EPISODE } else cached = e1
+            if (e1 is MatchCache.Entry.Hit) { cached = e1; kind = EntryKind.EPISODE }
+            else if (cached is MatchCache.Entry.Absent) cached = e1
         }
     }
     val url: String? = when (val hit = cached) {
@@ -63,8 +69,20 @@ suspend fun resolveData(
             val searchStarted = System.nanoTime()
             var match: SearchResultDto? = null
             var sawEpisodes = false
+            var sawTitle = false
+            var failure: ProviderSearchException? = null
+            /** Null when the search failed. */
+            suspend fun search(query: String): List<SearchResultDto>? = try {
+                client.search(providerId, query, timeoutMs)
+            } catch (e: ProviderSearchException) {
+                // Some extensions fail when there is simply nothing to list, so a quick failure does not end it.
+                if ((System.nanoTime() - searchStarted) / 1_000_000 >= SLOW_SEARCH_MS) throw e
+                // Two names: the failure that says more wins over "no data".
+                if (failure == null || failure?.code == NO_DATA) failure = e
+                null
+            }
             for (name in info.names.take(2)) {
-                val results = client.search(providerId, name, timeoutMs)
+                val results = search(name) ?: continue
                 val plain = pickMatch(info, type, results, kitsu, id.episode)
                 if (plain != null) {
                     match = plain
@@ -77,14 +95,15 @@ suspend fun resolveData(
                     }
                     if (match != null) break
                     sawEpisodes = sawEpisodes || listsEpisodes(info, results)
+                    sawTitle = sawTitle || listsParts(info, results)
                 }
             }
             if (match == null && perEntry && sawEpisodes) {
                 // The site lists episodes one by one and the list was cut short: ask for this one.
-                val results = client.search(
+                val results = search(
                     // The name is not part of the format string: a "%" in a title would break it.
-                    providerId, info.names.first() + String.format(java.util.Locale.ROOT, " S%02dE%02d", season, episode), timeoutMs,
-                )
+                    info.names.first() + String.format(java.util.Locale.ROOT, " S%02dE%02d", season, episode),
+                ).orEmpty()
                 pickSeriesEntry(info, results, season!!, episode!!)?.let {
                     match = it.result
                     kind = it.kind
@@ -92,6 +111,8 @@ suspend fun resolveData(
             }
             val storeKey = when {
                 !perEntry -> key
+                // Not one entry of this series, and the search worked: no other episode is there either.
+                match == null && !sawTitle && failure == null -> key
                 match == null -> episodeKey
                 kind == EntryKind.SERIES -> key
                 kind == EntryKind.SEASON -> seasonKey
@@ -104,15 +125,10 @@ suspend fun resolveData(
                 onOutcome(SearchOutcome.HIT)
                 found.url
             } else {
-                // The engine answers an empty list both for "the site does not have it" and
-                // for a search that failed (blocked, down, timed out). A failure is slow, so
-                // a slow empty answer is not remembered as "not there".
-                if ((System.nanoTime() - searchStarted) / 1_000_000 < SLOW_SEARCH_MS) {
-                    cache.store(storeKey, providerId, null)
-                    onOutcome(SearchOutcome.MISS)
-                } else {
-                    onOutcome(SearchOutcome.FAIL)
-                }
+                // "No data" is what an extension with no results often says: a miss, though not a sure one.
+                failure?.let { if (it.code != NO_DATA) throw it }
+                cache.store(storeKey, providerId, null)
+                onOutcome(SearchOutcome.MISS)
                 null
             }
         }
@@ -123,7 +139,7 @@ suspend fun resolveData(
     val details = try {
         client.details(providerId, url, timeoutMs)
     } catch (e: EngineException) {
-        if (e.status == 404 || e.code == "provider_no_data") {
+        if (e.status == 404 || e.code == NO_DATA) {
             cache.forget(
                 when (kind) {
                     EntryKind.SERIES -> key

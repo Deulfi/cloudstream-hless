@@ -169,6 +169,14 @@ class SafeFetchTest {
     }
 
     @Test
+    fun `a time limit ends a request that hangs`() = runBlocking {
+        val base = server { s -> s.createContext("/hang") { Thread.sleep(2_500); it.close() } }
+        val started = System.nanoTime()
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(300) { SafeFetch(allowPrivate = true).fetch("GET", "$base/hang", emptyMap(), 16) })
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 1_500)
+    }
+
+    @Test
     fun `only http and https are fetched`() = runBlocking {
         assertNull(SafeFetch(allowPrivate = true).fetch("GET", "file:///etc/passwd", emptyMap(), 16))
         assertNull(SafeFetch(allowPrivate = true).fetch("GET", "ftp://example.org/x", emptyMap(), 16))

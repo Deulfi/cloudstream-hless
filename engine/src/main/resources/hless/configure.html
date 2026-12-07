@@ -334,7 +334,7 @@
       li.appendChild(label);
       if (p.tries > 0) {
         var stat = text('span', p.hits + '/' + p.tries, 'tag');
-        stat.title = 'Found the title ' + p.hits + ' times in ' + p.tries + ' searches' + (dormant ? '; searched last' : '');
+        stat.title = 'Delivered links ' + p.hits + ' times in ' + p.tries + ' searches' + (dormant ? '; searched last' : '');
         li.appendChild(stat);
       }
       li.appendChild(button('▲', 'Move up', function () { moveVisible(i, -1); changed(); renderProviders(); }));

@@ -124,6 +124,14 @@ fun pickSeriesEntry(info: TitleInfo, results: List<SearchResultDto>, season: Int
 fun listsEpisodes(info: TitleInfo, results: List<SearchResultDto>): Boolean =
     results.any { r -> EPISODE_SUFFIX.find(r.name.trim())?.let { baseMatches(info, it.groupValues[1], r.year) } == true }
 
+/** True when the results hold any episode or season entry of this title. */
+fun listsParts(info: TitleInfo, results: List<SearchResultDto>): Boolean = results.any { r ->
+    val name = r.name.trim()
+    val base = (EPISODE_SUFFIX.find(name) ?: SEASON_SUFFIX.find(name))?.groupValues?.get(1)
+    // No year check: a season's entry often carries that season's year.
+    base != null && baseMatches(info, base, null)
+}
+
 /** The episode of a per-season entry: its episodes often carry no season number. */
 fun pickSeasonEntryEpisode(details: DetailsDto, season: Int, episode: Int): EpisodeDto? {
     val pool = details.episodes.filter { it.episode == episode && (it.season == null || it.season == season) }

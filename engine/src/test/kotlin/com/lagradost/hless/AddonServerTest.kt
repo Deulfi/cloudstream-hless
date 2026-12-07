@@ -197,6 +197,31 @@ class AddonServerTest {
     }
 
     @Test
+    fun `the movie and the series catalog share one scrape, and a failure is not kept`() {
+        val items = listOf(SearchResultDto(name = "A Movie", url = "https://a/m1", provider = "a", type = "Movie"))
+        var broken = true
+        val engine = FakeClient(
+            providers = listOf(providerA),
+            homeHandler = { p, _ ->
+                if (broken) error("down")
+                HomePageDto(provider = p, page = 1, lists = listOf(HomePageListDto(name = "l", isHorizontal = true, items = items)))
+            },
+        )
+        val id = "hless-" + HlessId.b64url("a")
+        testApplication {
+            application { addonModule(RecordingService(), engine, null) }
+            assertEquals(HttpStatusCode.BadGateway, client.get("/catalog/movie/$id.json").status)
+            broken = false
+            kotlinx.coroutines.delay(100)
+            val movie = client.get("/catalog/movie/$id.json")
+            assertEquals(HttpStatusCode.OK, movie.status)
+            assertEquals("max-age=600", movie.headers[HttpHeaders.CacheControl])
+            assertEquals(HttpStatusCode.OK, client.get("/catalog/series/$id.json").status)
+            assertEquals(2, engine.homeCalls.size)   // the failed one and the shared one
+        }
+    }
+
+    @Test
     fun `catalog search route calls the engine search`() {
         val engine = FakeClient(providers = listOf(providerA), searchResults = listOf(
             SearchResultDto(name = "Found", url = "https://a/f", provider = "a", type = "Movie"),

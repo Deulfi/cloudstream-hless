@@ -13,14 +13,14 @@ import com.lagradost.macos.models.RepoPluginDto
 import com.lagradost.macos.models.ReposSyncRequestDto
 import com.lagradost.macos.models.RepositoryDto
 import com.lagradost.macos.models.SearchResultDto
+import com.lagradost.macos.models.SearchStreamEventDto
 import com.lagradost.macos.models.SolveCallbackRequestDto
 import com.lagradost.macos.models.SolvePendingDto
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,11 +30,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 /** A non-2xx engine response. [code] comes from the JSON body when present. */
-class EngineException(
+open class EngineException(
     val status: Int,
     val code: String?,
     message: String,
 ) : Exception(message)
+
+/** The provider's search failed (blocked, down, broken); the engine itself is fine. */
+class ProviderSearchException(code: String?, message: String) : EngineException(502, code, message)
 
 /** Typed client for the engine's loopback HTTP API. */
 interface EngineClient {
@@ -44,6 +47,7 @@ interface EngineClient {
 
     suspend fun providers(timeoutMs: Long = 30_000): List<ProviderInfoDto>
 
+    /** An empty list means the site does not have it; a search that failed throws [ProviderSearchException]. */
     suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto>
 
     suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto
@@ -85,6 +89,7 @@ class OkHttpEngineClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .dispatcher(dispatcher(total = 256, perHost = 256))
         .build(),
 ) : EngineClient {
 
@@ -119,12 +124,25 @@ class OkHttpEngineClient(
     override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> =
         request(
             "GET",
-            "/search",
+            // Not /search: that one answers an empty list for a failure too, and keeps
+            // searching after the caller has given up.
+            "/search/stream",
             query = { it.addQueryParameter("q", query).addQueryParameter("plugins", providerId) },
             timeoutMs = timeoutMs,
         ) {
-            json.decodeFromString<List<SearchResultDto>>(it)
+            parseSearch(it)
         }
+
+    /** One JSON event per line, closed by `done`. */
+    internal fun parseSearch(text: String): List<SearchResultDto> {
+        val events = text.lineSequence().filter { it.isNotBlank() }
+            .map { json.decodeFromString<SearchStreamEventDto>(it) }.toList()
+        events.firstOrNull { it.type == "provider_error" }?.let {
+            throw ProviderSearchException(it.failure?.code, it.error ?: "search failed")
+        }
+        if (events.none { it.type == "done" }) throw ProviderSearchException(null, "search was cut short")
+        return events.flatMap { it.results }
+    }
 
     override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto =
         request(
@@ -255,48 +273,38 @@ class OkHttpEngineClient(
         timeoutMs: Long,
         auth: Boolean = true,
         decode: (String) -> T,
-    ): T = withContext(Dispatchers.IO) {
-        var attempt = 0
-        suspend fun tryOnce(): T {
-            val url = base.newBuilder()
-                .encodedPath(path)
-                .apply { query(this) }
-                .build()
-            val builder = Request.Builder()
-                .url(url)
-                .method(method, body?.toRequestBody(JSON_MEDIA_TYPE))
-            if (auth) builder.header("Authorization", "Bearer $token")
+    ): T {
+        val url = base.newBuilder()
+            .encodedPath(path)
+            .apply { query(this) }
+            .build()
+        val builder = Request.Builder()
+            .url(url)
+            .method(method, body?.toRequestBody(JSON_MEDIA_TYPE))
+        if (auth) builder.header("Authorization", "Bearer $token")
+        var retries = 0
+        while (true) {
             val call = httpClient.newCall(builder.build())
             call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
-            val response = call.execute()
-            response.use {
-                val status = it.code
-                val text = it.body?.string().orEmpty()
-                return when {
-                    status in 200..299 -> decode(text)
-                    // 429: the engine's rate limiter refused; wait and retry, at most 3 times.
-                    status == 429 && attempt < 3 -> {
-                        attempt++
-                        delay(250)
-                        tryOnce()
-                    }
-                    else -> throw parseError(status, text)
+            val (status, text) = call.await { it.code to it.body.string() }
+            when {
+                status in 200..299 -> return decode(text)
+                // 429: the engine's rate limiter refused; wait and retry, at most 3 times.
+                status == 429 && retries < 3 -> {
+                    retries++
+                    delay(250)
                 }
+                else -> throw parseError(status, text)
             }
         }
-        tryOnce()
     }
 
-    private fun parseError(status: Int, body: String): EngineException {
-        val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull()
-        val obj = parsed?.jsonObject
-        val code = obj?.let {
-            it.get("failure")?.jsonObject?.get("code")?.jsonPrimitive?.content
-                ?: it.get("code")?.jsonPrimitive?.content
-        }
-        val message = obj?.get("error")?.jsonPrimitive?.content
-            ?: "engine returned HTTP $status"
-        return EngineException(status, code, message)
+    internal fun parseError(status: Int, body: String): EngineException {
+        val obj = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject
+        fun JsonObject.text(name: String) = (get(name) as? JsonPrimitive)?.contentOrNull
+        // "failure" is null for the engine's own refusals (429, 404, 422).
+        val code = (obj?.get("failure") as? JsonObject)?.text("code") ?: obj?.text("code")
+        return EngineException(status, code, obj?.text("error") ?: "engine returned HTTP $status")
     }
 
     companion object {

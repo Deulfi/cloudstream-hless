@@ -55,7 +55,7 @@ interface StreamService {
  */
 class ServerInfo(val mediaflow: Boolean = false, val publicUrl: String? = null, val shared: Boolean = false)
 
-const val ADDON_VERSION: String = "0.4.4"
+const val ADDON_VERSION: String = "0.4.5"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
@@ -85,6 +85,7 @@ fun Application.addonModule(
         proceed()
     }
     val providers = ProviderCache(client)
+    val catalogs = CatalogCache(client)
     val streamLimit = RateLimiter(rateLimit)
     // Opening the board asks every catalog at once, so browsing gets more room.
     val browseLimit = RateLimiter(rateLimit * 10)
@@ -126,15 +127,15 @@ fun Application.addonModule(
             }
             get("/catalog/{type}/{id}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"])
+                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"])
             }
             get("/catalog/{type}/{id}/search={q}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
+                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
             }
             get("/catalog/{type}/{id}/skip={n}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
+                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
             }
             get("/meta/{type}/{id}.json") {
                 if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
@@ -360,7 +361,7 @@ private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = bui
  * items. [skip] picks the home page: 0 -> page 1, 50 -> page 2, and so on.
  */
 private suspend fun ApplicationCall.catalogRoute(
-    client: EngineClient,
+    catalogs: CatalogCache,
     allowed: suspend ApplicationCall.(String) -> Boolean,
     type: String?,
     id: String?,
@@ -373,10 +374,10 @@ private suspend fun ApplicationCall.catalogRoute(
     if (!allowed(providerId)) return respond(HttpStatusCode.NotFound)
     val items: List<JsonObject> = try {
         val results = if (query != null) {
-            client.search(providerId, query, timeoutMs = 30_000)
+            catalogs.search(providerId, query)
         } else {
             val page = (skip?.coerceAtLeast(0) ?: 0) / 50 + 1
-            client.home(providerId, page, timeoutMs = 30_000).lists.flatMap { it.items }
+            catalogs.home(providerId, page)
         }
         results
             .filter { it.type in wantedTypes(type) }
@@ -392,7 +393,8 @@ private suspend fun ApplicationCall.catalogRoute(
         println("hless: catalog failed for $type/$id: ${e.javaClass.simpleName}")
         return respond(HttpStatusCode.BadGateway)
     }
-    response.headers.append(HttpHeaders.CacheControl, "max-age=60")
+    val maxAge = if (query == null && items.isNotEmpty()) CatalogCache.HOME_TTL_MS / 1000 else 60
+    response.headers.append(HttpHeaders.CacheControl, "max-age=$maxAge")
     respond(buildJsonObject { put("metas", JsonArray(items)) })
 }
 

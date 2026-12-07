@@ -62,6 +62,8 @@ class StreamServiceImpl(
         val info: ProviderInfoDto,
         val usefulness: Usefulness,
         startedAt: Long,
+        /** It failed the last few times: its links are taken when they come, not waited for. */
+        val failing: Boolean = false,
         /** Tasks whose search must be over before this one searches (the dormant providers wait for the useful ones). */
         val startAfter: List<ProviderTask> = emptyList(),
     ) {
@@ -279,7 +281,7 @@ class StreamServiceImpl(
     ): ProviderTask {
         val key = "$titleKey|${provider.providerId}"
         val now = clock()
-        val fresh = ProviderTask(ProviderRef(provider.name, provider.providerId, provider.language), provider, usefulness, now, startAfter)
+        val fresh = ProviderTask(ProviderRef(provider.name, provider.providerId, provider.language), provider, usefulness, now, stats.isFailing(provider.name), startAfter)
         val chosen = tasks.compute(key) { _, current -> if (current != null && isFresh(current, now)) current else fresh }!!
         if (chosen === fresh) {
             // Undispatched: the task queues for the search gate right here, so the gate's queue
@@ -321,6 +323,7 @@ class StreamServiceImpl(
                 while (task.startAfter.any { it.phase == "search" && it.finishedAt == 0L }) delay(POLL_MS)
             }
         }
+        var found = false
         var recorded = false
         fun record(outcome: SearchOutcome) {
             if (!recorded) {
@@ -331,12 +334,20 @@ class StreamServiceImpl(
         try {
             withTimeout(PROVIDER_TIMEOUT_MS) {
                 val data = gated {
-                    resolveData(client, provider.providerId, type, parsedId, info, timeoutMs = 20_000, cache = matches, onOutcome = ::record)
-                } ?: return@withTimeout
+                    resolveData(client, provider.providerId, type, parsedId, info, timeoutMs = 20_000, cache = matches) {
+                        // Having the title is not enough: what counts is whether links come of it.
+                        if (it == SearchOutcome.HIT) found = true else record(it)
+                    }
+                }
+                if (data == null) {
+                    if (found) record(SearchOutcome.MISS)   // another film, or not this episode
+                    return@withTimeout
+                }
                 task.matched = true
                 task.phase = "links"
                 task.lastActivityAt = clock()
                 val response = semaphore.withPermit { client.links(provider.providerId, data, budgetMs = 25_000) }
+                record(if (response.links.isEmpty()) SearchOutcome.FAIL else SearchOutcome.HIT)
                 response.links.map { it.source }.distinct().forEach(stats::noteHoster)
                 // Publish the links at once, so a slow probe never costs a stream at the deadline.
                 task.phase = "probe"
@@ -376,7 +387,7 @@ class StreamServiceImpl(
      *  3. the deadline passed; or
      *  4. the minimum wait passed, at least one provider has links, no provider that
      *     usually delivers is still working, none that already found the title is
-     *     still fetching its links, and nothing has happened for the quiet period.
+     *     still fetching its links (one that keeps failing does not count), and nothing has happened for the quiet period.
      * Returns whether every provider is done.
      */
     private suspend fun settle(wanted: List<ProviderTask>, relevant: List<ProviderTask>, started: Long): Boolean {
@@ -390,7 +401,7 @@ class StreamServiceImpl(
                 if (wanted.any { it.hasLinks } || elapsed >= deadlineMs + emptyWaitMs) return false
             }
             val likelyWorking = relevant.any { it.usefulness == Usefulness.LIKELY && it.finishedAt == 0L }
-            val working = relevant.any { it.matched && it.finishedAt == 0L }
+            val working = relevant.any { it.matched && !it.failing && it.finishedAt == 0L }
             if (!likelyWorking && !working && elapsed >= minWaitMs && relevant.any { it.hasLinks } &&
                 now - relevant.maxOf { it.lastActivityAt } >= quietMs
             ) return false

@@ -57,10 +57,14 @@ case "$1:$sandbox_mode" in
     ;;
 esac
 
+# Keep the memory near what is in use: the heap is shrunk to 20 % free in a full collection
+# (hless runs one when idle), and glibc keeps two malloc arenas instead of eight per core.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+
 # $drop and $engine_opt are unquoted on purpose: empty, or options.
 exec $drop java --add-modules=jdk.incubator.foreign --enable-native-access=ALL-UNNAMED \
   -XX:TieredStopAtLevel=1 -Xms16m "-Xmx${addon_heap}m" $engine_opt \
-  -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
+  -XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:-ShrinkHeapInSteps -XX:+ExitOnOutOfMemoryError \
   -Dsun.net.inetaddr.ttl=600 -Djava.awt.headless=true \
   -Dcs.cloudstream.home="${HLESS_DATA:-/data}" \
   -cp "${HLESS_JAR:-/app/daemon.jar}" "$@"

@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class ResolverTest {
@@ -24,8 +25,10 @@ class ResolverTest {
         private val results: List<SearchResultDto>,
         private val searchMs: Long = 0,
         private val detailsYear: Int? = null,
+        private val failWith: String? = null,
     ) : EngineClient {
         val searches = AtomicInteger(0)
+        val detailsCalls = AtomicInteger(0)
 
         override suspend fun health(): HealthDto = error("not used")
         override suspend fun awaitReady(timeoutMs: Long) = Unit
@@ -33,10 +36,11 @@ class ResolverTest {
         override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
             searches.incrementAndGet()
             if (searchMs > 0) delay(searchMs)
+            if (failWith != null) throw ProviderSearchException(failWith, "failed")
             return results
         }
         override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
-            DetailsDto(provider = providerId, url = url, name = "n", type = "Movie", movieData = "data", year = detailsYear)
+            detailsCalls.incrementAndGet().let { DetailsDto(provider = providerId, url = url, name = "n", type = "Movie", movieData = "data", year = detailsYear) }
         override suspend fun home(providerId: String, page: Int, timeoutMs: Long): HomePageDto = error("not used")
         override suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto = error("not used")
         override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
@@ -55,7 +59,7 @@ class ResolverTest {
     private val id = StremioId("tt1", null, null, null)
 
     @Test
-    fun `a quick empty answer is remembered as not there`() = runBlocking {
+    fun `an empty answer is remembered as not there`() = runBlocking {
         val client = SearchClient(emptyList())
         val cache = cache()
         assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache))
@@ -64,11 +68,41 @@ class ResolverTest {
     }
 
     @Test
-    fun `a slow empty answer probably failed and is not remembered`() = runBlocking {
-        val client = SearchClient(emptyList(), searchMs = 3_200)
+    fun `a failed search is not remembered, and the second name is tried only after a quick failure`() = runBlocking {
+        val two = info.copy(names = listOf("A", "B"))
+        for ((searchMs, searches) in listOf(0L to 2, 3_200L to 1)) {
+            val client = SearchClient(emptyList(), searchMs = searchMs, failWith = "timeout")
+            val cache = cache()
+            assertFailsWith<ProviderSearchException> { resolveData(client, "p", "movie", id, two, 10_000, cache) }
+            assertEquals(MatchCache.Entry.Absent, cache.lookup("tt1", "p"))
+            assertEquals(searches, client.searches.get())
+        }
+    }
+
+    @Test
+    fun `a series the site does not list is searched once for all its episodes`() = runBlocking {
+        val other = SearchResultDto(name = "Something Else", url = "https://p/x", provider = "p", type = "TvSeries")
+        val client = SearchClient(listOf(other))
         val cache = cache()
-        assertNull(resolveData(client, "p", "movie", id, info.copy(names = listOf("A", "B")), 10_000, cache))
-        assertEquals(MatchCache.Entry.Absent, cache.lookup("tt1", "p"))
+        val show = TitleInfo(listOf("Fallout"), 2024)
+        for (episode in 1..3) assertNull(resolveData(client, "p", "series", StremioId("tt4", null, 1, episode), show, 5_000, cache))
+        assertEquals(1, client.searches.get())
+        // a page already known for another season still counts
+        cache.store("tt4:S2", "p", "https://p/s2")
+        assertNull(resolveData(client, "p", "series", StremioId("tt4", null, 2, 1), show, 5_000, cache))   // this fake has no episodes
+        assertEquals(1, client.searches.get())
+        assertEquals(1, client.detailsCalls.get())
+    }
+
+    @Test
+    fun `another season in the results, or no data, is no proof that the whole series is missing`() = runBlocking {
+        val season1 = SearchResultDto(name = "Fallout - Staffel 1", url = "https://p/s1", provider = "p", type = "TvSeries", year = 2030)
+        val show = TitleInfo(listOf("Fallout"), 2024)
+        for (client in listOf(SearchClient(listOf(season1)), SearchClient(emptyList(), failWith = "provider_no_data"))) {
+            val cache = cache()
+            for (episode in listOf(1, 1, 2)) assertNull(resolveData(client, "p", "series", StremioId("tt5", null, 2, episode), show, 5_000, cache))
+            assertEquals(2, client.searches.get())   // once per episode
+        }
     }
 
     @Test
