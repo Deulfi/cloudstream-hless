@@ -205,6 +205,20 @@ class StreamServiceImplTest {
     }
 
     @Test
+    fun `a person's shorter wait answers sooner`() = runBlocking {
+        val fake = FakeClient(
+            providers = listOf(provider("quick"), provider("slow")),
+            linksDelayMs = mapOf("slow" to 60_000L),
+            links = mapOf("quick" to listOf(link("https://quick.example/stream"))),
+        )
+        val service = service(fake, deadlineMs = 20_000, minWaitMs = 10_000)
+        val started = System.currentTimeMillis()
+        val result = service.streams("movie", "tt0000046", Settings(deadlineMs = 600))
+        assertTrue(System.currentTimeMillis() - started < 3_000)
+        assertEquals(listOf("https://quick.example/stream"), result.streams.map { it.url })
+    }
+
+    @Test
     fun `when every provider is done the answer is complete and immediate`() = runBlocking {
         val fake = FakeClient(
             providers = listOf(provider("a"), provider("b")),
@@ -409,6 +423,61 @@ class StreamServiceImplTest {
         assertFalse(result.complete)
         assertEquals(0, result.loading)          // nothing worth waiting for is left
         assertTrue(System.currentTimeMillis() - started < 5_000)
+    }
+
+    @Test
+    fun `with nothing found, the dormant providers are waited for`() = runBlocking {
+        val stats = freshStats()
+        settle(stats, "ghost", SearchOutcome.FAIL, 10)
+        val fake = FakeClient(
+            providers = listOf(provider("ghost"), provider("empty")),
+            searchDelayMs = mapOf("ghost" to 1_000L),
+            links = mapOf("ghost" to listOf(link("https://ghost.example/stream"))),
+        )
+        val service = service(fake, deadlineMs = 20_000, minWaitMs = 100, quietMs = 100, stats = stats)
+        val result = service.streams("movie", "tt0000038", Settings())
+        assertEquals(listOf("https://ghost.example/stream"), result.streams.map { it.url })
+    }
+
+    @Test
+    fun `an empty answer counts the dormant providers still working as loading`() = runBlocking {
+        val stats = freshStats()
+        settle(stats, "ghost", SearchOutcome.FAIL, 10)
+        val fake = FakeClient(
+            providers = listOf(provider("ghost"), provider("empty")),
+            searchDelayMs = mapOf("ghost" to 60_000L),
+        )
+        val service = service(fake, deadlineMs = 500, minWaitMs = 100, quietMs = 100, stats = stats)
+        val result = service.streams("movie", "tt0000039", Settings())
+        assertEquals(0, result.streams.size)
+        assertFalse(result.complete)
+        assertEquals(1, result.loading)
+    }
+
+    private fun timeoutService(fake: FakeClient, stats: ProviderStats, gate: kotlinx.coroutines.sync.Semaphore) = StreamServiceImpl(
+        fake, titles = FakeTitles(), prober = NoProbe, deadlineMs = 300, minWaitMs = 100, quietMs = 100, emptyWaitMs = 0,
+        stats = stats, prefetch = false, matches = freshMatches(), providerTimeoutMs = 400, searchGate = gate,
+    ).also { services += it }
+
+    @Test
+    fun `a provider that timed out waiting for a search place is not counted as failing`() = runBlocking {
+        val stats = freshStats()
+        val gate = kotlinx.coroutines.sync.Semaphore(1)
+        gate.acquire()   // every place taken, for longer than the provider may take
+        val fake = FakeClient(providers = listOf(provider("queued")))
+        timeoutService(fake, stats, gate).streams("movie", "tt0000044", Settings())
+        delay(600)
+        assertTrue(fake.searches.isEmpty())
+        assertEquals(0, stats.counts("queued").tries)
+    }
+
+    @Test
+    fun `a provider that timed out in its own search is counted as failing`() = runBlocking {
+        val stats = freshStats()
+        val fake = FakeClient(providers = listOf(provider("slow")), searchDelayMs = mapOf("slow" to 60_000L))
+        timeoutService(fake, stats, kotlinx.coroutines.sync.Semaphore(1)).streams("movie", "tt0000045", Settings())
+        delay(600)
+        assertEquals(1, stats.counts("slow").fails)
     }
 
     @Test

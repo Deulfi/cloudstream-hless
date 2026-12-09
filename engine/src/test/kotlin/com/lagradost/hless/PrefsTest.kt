@@ -18,11 +18,20 @@ class PrefsTest {
     private fun segment(text: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray())
 
     @Test
+    fun `a person's wait is clamped, and missing means the server's`() {
+        assertNull(null.resolve(defaults).deadlineMs)
+        assertNull(Prefs().resolve(defaults).deadlineMs)
+        assertEquals(6_000L, Prefs(wait = 6).resolve(defaults).deadlineMs)
+        assertEquals(3_000L, Prefs(wait = 0).resolve(defaults).deadlineMs)
+        assertEquals(25_000L, Prefs(wait = 3_600).resolve(defaults).deadlineMs)
+    }
+
+    @Test
     fun `preferences survive a round trip`() {
         val prefs = Prefs(
             langs = listOf("de", "en"), minH = 720, maxH = 1080, off = listOf("A"), first = listOf("B"),
             sort = "size", perProv = 3, total = 20, variants = "all", flags = "code", icons = false, proxy = false,
-            order = listOf("B", "A"), smart = false, hostOff = listOf("Voe"), hint = false,
+            order = listOf("B", "A"), smart = false, hostOff = listOf("Voe"), hint = false, wait = 6,
         )
         assertEquals(prefs, decodePrefs(encodePrefs(prefs)))
     }

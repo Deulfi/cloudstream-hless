@@ -33,6 +33,8 @@ data class Settings(
     val ownProxy: OwnProxy? = null,
     /** Add a note to the list when results are still loading or were hidden by a filter. */
     val hint: Boolean = true,
+    /** Longest wait before answering; null: the server's (`HLESS_DEADLINE_MS`). */
+    val deadlineMs: Long? = null,
 ) {
     companion object {
         fun fromConfig(): Settings = Settings(

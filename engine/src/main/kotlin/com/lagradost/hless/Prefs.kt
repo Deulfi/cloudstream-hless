@@ -41,6 +41,8 @@ data class Prefs(
     /** The person's own MediaFlow proxy, used instead of the server's. */
     val mfUrl: String? = null,
     val mfPw: String? = null,
+    /** Longest wait for slow providers, in seconds ("quick" / "thorough" on the page); missing: the server's. */
+    val wait: Int? = null,
 )
 
 private val prefsJson = Json { ignoreUnknownKeys = true; isLenient = false; encodeDefaults = false; explicitNulls = false }
@@ -50,6 +52,9 @@ private const val MAX_BYTES = 6_144
 private const val MAX_LIST = 60
 private const val MAX_PROVIDER_LIST = 200
 private const val MAX_NAME = 40
+/** A person's wait: short enough to still show something, below where players may give up on the addon. */
+private const val MIN_WAIT_S = 3
+private const val MAX_WAIT_S = 25
 
 /**
  * Reads the part after `c~`. Anything wrong with it (too long, not base64,
@@ -105,6 +110,7 @@ fun Prefs?.resolve(defaults: Settings): Settings {
         proxy = proxy ?: defaults.proxy,
         ownProxy = ownProxy(mfUrl, mfPw),
         hint = hint ?: defaults.hint,
+        deadlineMs = wait?.coerceIn(MIN_WAIT_S, MAX_WAIT_S)?.let { it * 1_000L } ?: defaults.deadlineMs,
     )
 }
 

@@ -108,6 +108,16 @@ class StreamRankerTest {
     }
 
     @Test
+    fun `of duplicate urls the best-ranked copy is kept`() {
+        val english = candidate("P1", "Eng", "en", 1080, "https://x")
+        val german = candidate("P2", "Kino", "de", 1080, "https://x")
+        val byLang = rank(listOf(english, german), RankSettings(langs = listOf("de", "en"))).streams
+        assertEquals(listOf("P2"), byLang.map { it.name })
+        val first = rank(listOf(english, german), RankSettings(langs = listOf("en"), providersFirst = listOf("Kino"))).streams
+        assertEquals(listOf("P2"), first.map { it.name })
+    }
+
+    @Test
     fun `max streams cuts the tail`() {
         val a = candidate("P1", "A", "en", 1080, "https://a")
         val b = candidate("P2", "B", "en", 720, "https://b")

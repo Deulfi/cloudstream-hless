@@ -38,7 +38,8 @@ fun main() {
     // The server answers at once, also on a first start that still has extensions to
     // install; those providers simply appear when they are ready.
     background.launch { bootstrap(client) }
-    startAddonServer(StreamServiceImpl(client, titles), client)
+    val providers = ProviderCache(client)
+    startAddonServer(StreamServiceImpl(client, titles, providers = providers), client, providers)
 }
 
 /**

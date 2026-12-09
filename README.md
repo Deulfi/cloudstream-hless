@@ -102,8 +102,8 @@ again as above, then `sudo systemctl restart hless`.
 
 Open `http://<host>:7000/` (with `/<secret>/` in front when a secret is set). That
 is the configuration page: it shows the addon link to install in Stremio, and lets
-you set language, resolution range, provider order and on/off, hosters to hide and
-sorting. Those choices are stored in the addon link itself, not on the server.
+you set language, resolution range, provider order and on/off, hosters to hide,
+sorting and how long to wait for slow providers. Those choices are stored in the addon link itself, not on the server.
 
 No sources, streams or providers are included; you bring the repository URLs. See
 [DISCLAIMER.md](DISCLAIMER.md).
@@ -133,7 +133,7 @@ configuration page overrides them per installed link.
 | `HLESS_FLAGS` | `emoji` | Language flags: `emoji`, `code` or `none`. |
 | `HLESS_ICONS` | `true` | Emoji icons in the rows. |
 | `HLESS_HINT` | `true` | Add a "still loading" / "hidden by filter" note row to partial answers. |
-| `HLESS_DEADLINE_MS` | `15000` | Longest wait before answering Stremio. |
+| `HLESS_DEADLINE_MS` | `15000` | Longest wait before answering Stremio. A person can pick a shorter or longer wait (3 to 25 s) on the configuration page. |
 | `HLESS_EMPTY_WAIT_MS` | `10000` | When nothing at all is ready at the deadline, keep waiting this much longer for the first link. |
 | `HLESS_MIN_WAIT_MS` / `HLESS_QUIET_MS` | `4000` / `2000` | Earliest answer, and how long things must be quiet to answer early. |
 | `HLESS_TMDB_KEY` | none | TMDB API key, for titles in other languages (the search then also uses them). |

@@ -16,8 +16,6 @@ class RateLimiter(
 
     private val buckets = HashMap<String, Bucket>()
 
-    val enabled: Boolean get() = perMinute > 0
-
     /** True when [client] may make one more request now (and counts it). */
     @Synchronized
     fun allow(client: String): Boolean {

@@ -72,7 +72,7 @@ fun askProvider(name: String, settings: RankSettings): Boolean {
 }
 
 /**
- * 2g: drop by minimum and maximum height, dedupe by URL (keep first), sort,
+ * 2g: drop by minimum and maximum height, sort, dedupe by URL (keep the best-ranked),
  * cap per provider while walking the sorted list, cut at maxStreams.
  * Unknown heights sort after known ones and are never filtered out.
  */
@@ -92,12 +92,11 @@ fun rank(candidates: List<Candidate>, settings: RankSettings): RankResult {
             else -> filtered += candidate
         }
     }
+    // Sorted before deduplicating, so the copy kept is the best-ranked one (provider first, language).
     val seen = HashSet<String>()
-    val unique = filtered.filter { candidate ->
+    val sorted = filtered.sortedWith(order(settings)).filter { candidate ->
         seen.add(candidate.url).also { if (!it) drop(DropReason.DUPLICATE) }
     }
-
-    val sorted = unique.sortedWith(order(settings))
     val kept = HashMap<String, Int>()
     val out = ArrayList<StremioStream>()
     for (candidate in sorted) {

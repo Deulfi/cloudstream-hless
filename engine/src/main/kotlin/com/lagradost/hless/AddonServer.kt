@@ -53,9 +53,15 @@ interface StreamService {
  * people use this server, so what one of them searched for (how often a provider
  * found something, which hosters were seen how often) is not shown to the others.
  */
-class ServerInfo(val mediaflow: Boolean = false, val publicUrl: String? = null, val shared: Boolean = false)
+class ServerInfo(
+    val mediaflow: Boolean = false,
+    val publicUrl: String? = null,
+    val shared: Boolean = false,
+    /** The server's longest wait for slow providers, in seconds (`HLESS_DEADLINE_MS`). */
+    val waitS: Long = 15,
+)
 
-const val ADDON_VERSION: String = "0.4.6"
+const val ADDON_VERSION: String = "0.4.7"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
@@ -77,6 +83,8 @@ fun Application.addonModule(
     rateLimit: Int = 0,
     /** The reverse proxies whose X-Forwarded-For says who the client is (`HLESS_TRUSTED_PROXIES`). */
     trustedProxies: TrustedProxies = TrustedProxies.DEFAULT,
+    /** The provider list, shared with the stream service so both see the same one. */
+    providers: ProviderCache = ProviderCache(client),
 ) {
     install(ContentNegotiation) { json(addonJson) }
     intercept(ApplicationCallPipeline.Plugins) {
@@ -84,7 +92,6 @@ fun Application.addonModule(
         call.response.headers.append(HttpHeaders.AccessControlAllowHeaders, "*")
         proceed()
     }
-    val providers = ProviderCache(client)
     val catalogs = CatalogCache(client)
     val streamLimit = RateLimiter(rateLimit)
     // Opening the board asks every catalog at once, so browsing gets more room.
@@ -259,7 +266,7 @@ internal fun requestOrigin(
 }
 
 /** The providers, cached for 60 s. A failed refresh keeps the previous list. */
-private class ProviderCache(private val client: EngineClient) {
+class ProviderCache(private val client: EngineClient) {
     @Volatile private var at = 0L
     @Volatile private var value: List<ProviderInfoDto> = emptyList()
 
@@ -351,6 +358,7 @@ private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = bui
         put("proxy", defaults.proxy)
         put("smart", defaults.rank.smart)
         put("hint", defaults.hint)
+        put("wait", server.waitS)
         put("order", JsonArray(defaults.rank.order.map { JsonPrimitive(it) }))
         put("hostOff", JsonArray(defaults.rank.hostersOff.map { JsonPrimitive(it) }))
     })
@@ -480,14 +488,15 @@ private val addonJson = Json {
 }
 
 /** Starts the addon server on [Config.port] (all interfaces) and blocks. */
-fun startAddonServer(service: StreamService, client: EngineClient) {
+fun startAddonServer(service: StreamService, client: EngineClient, providers: ProviderCache) {
     embeddedServer(Netty, host = "0.0.0.0", port = Config.port) {
         addonModule(
             service, client, Config.secret,
             defaults = Settings.fromConfig(),
-            server = ServerInfo(mediaflow = MediaFlow.configured(), publicUrl = Config.publicUrl, shared = Config.shared),
+            server = ServerInfo(mediaflow = MediaFlow.configured(), publicUrl = Config.publicUrl, shared = Config.shared, waitS = Config.deadlineMs / 1000),
             rateLimit = Config.rateLimit,
             trustedProxies = Config.trustedProxies,
+            providers = providers,
             healthy = {
                 runCatching { client.health().extensions.phase in setOf("ready", "safe_mode") }.getOrDefault(false)
             },

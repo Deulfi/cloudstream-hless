@@ -33,11 +33,11 @@ fun parseStremioId(type: String, id: String): StremioId? {
                 val episode = parts[2].toIntOrNull()
                 if (season != null && episode != null) return StremioId(parts[0], null, season, episode)
             }
-            if (kitsuEp != null) return StremioId(null, kitsuEp.groupValues[1], null, kitsuEp.groupValues[2].toInt())
+            if (kitsuEp != null) return kitsuEp.groupValues[2].toIntOrNull()?.let { StremioId(null, kitsuEp.groupValues[1], null, it) }
             if (kitsu != null) return StremioId(null, kitsu.groupValues[1], null, null)
         }
         "anime" -> {
-            if (kitsuEp != null) return StremioId(null, kitsuEp.groupValues[1], null, kitsuEp.groupValues[2].toInt())
+            if (kitsuEp != null) return kitsuEp.groupValues[2].toIntOrNull()?.let { StremioId(null, kitsuEp.groupValues[1], null, it) }
             if (kitsu != null) return StremioId(null, kitsu.groupValues[1], null, null)
         }
     }

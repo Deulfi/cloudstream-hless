@@ -41,7 +41,7 @@ class StreamServiceImpl(
     private val client: EngineClient,
     private val titles: TitleLookup = TitleSource(),
     private val kitsuLookup: TitleLookup = KitsuLookup(),
-    private val prober: Prober = LinkProbe(),
+    private val prober: Prober = LinkProbe(SafeFetch(allowPrivate = Config.extensionsLan)),
     private val deadlineMs: Long = Config.deadlineMs,
     /** After the deadline, how much longer to wait while there is nothing at all to show. */
     private val emptyWaitMs: Long = Config.emptyWaitMs,
@@ -56,6 +56,17 @@ class StreamServiceImpl(
     private val matches: MatchCache = MatchCache(HlessStores.matchStore),
     /** Seals the server's MediaFlow URLs so no player sees the password; null when off. */
     private val sealer: MediaFlowSealer? = MediaFlowSealer.fromConfig(),
+    /** One provider's whole work for one title, the wait for a search place included. */
+    private val providerTimeoutMs: Long = 45_000L,
+    /**
+     * Title searches. The engine runs 8 searches at once and queues the rest in no
+     * useful order; asking for 6 here keeps its queue empty, so the order in which
+     * the providers were started is the order in which they search (the semaphore
+     * is fair).
+     */
+    private val searchGate: Semaphore = Semaphore(SEARCH_GATE),
+    /** The provider list (60 s cache), shared with the addon's routes. */
+    private val providers: ProviderCache = ProviderCache(client),
 ) : StreamService {
 
     /** One provider's work for one title. */
@@ -78,6 +89,8 @@ class StreamServiceImpl(
         @Volatile var probing: Int = 0
         /** Has links to show, all probed: its slower hosters are taken when they come, not waited for. */
         val showable: Boolean get() = hasLinks && probing == 0
+        /** Waiting for a search place: a timeout now says nothing about the provider itself. */
+        @Volatile var queued: Boolean = false
         /** search, links, probe or done. */
         @Volatile var phase: String = "search"
         /** 0 while running. */
@@ -91,14 +104,6 @@ class StreamServiceImpl(
 
     /** Link extraction, the heavy part. */
     private val semaphore = Semaphore(16)
-
-    /**
-     * Title searches. The engine runs 8 searches at once and queues the rest in no
-     * useful order; asking for 6 here keeps its queue empty, so the order in which
-     * the providers were started is the order in which they search (the semaphore
-     * is fair).
-     */
-    private val searchGate = Semaphore(SEARCH_GATE)
 
     init {
         scope.launch {
@@ -141,7 +146,7 @@ class StreamServiceImpl(
         } else {
             titles.lookup(effectiveType, parsedId.imdb!!)
         }) ?: return StreamResult(emptyList(), false)
-        val providers = client.providers().filter { provider ->
+        val providers = this.providers.get().filter { provider ->
             val hasType = if (kitsu) {
                 provider.tvTypes.any { it in kitsuProviderTypes }
             } else {
@@ -158,12 +163,14 @@ class StreamServiceImpl(
         }
         evictOldFinished()
         val relevant = relevantOf(wanted)
-        val complete = settle(wanted, relevant, started)
+        val complete = settle(wanted, relevant, started, settings.deadlineMs ?: deadlineMs)
         val results = wanted.mapNotNull { it.result }
         val rendered = renderStreams(
             results, titleLine(info, parsedId), info.runtimeMin, settings, StreamMapper.defaultMediaflow,
         )
-        val loading = if (complete) 0 else relevant.count { it.finishedAt == 0L }
+        // Nothing to show yet: every provider still working is worth a "reopen" hint, dormant ones too.
+        val waitingOn = if (wanted.none { it.hasLinks }) wanted else relevant
+        val loading = if (complete) 0 else waitingOn.count { it.finishedAt == 0L }
         println(
             "hless: $id $effectiveType: ${results.size}/${providers.size} providers answered, " +
                 "${rendered.links} links, ${rendered.streams.size} shown, dropped ${rendered.dropped} " +
@@ -216,7 +223,7 @@ class StreamServiceImpl(
         val hless = HlessId.decode(id) ?: return StreamResult(emptyList(), true)
         // only the server's own MediaFlow is woken: never an address a person put in their link
         if (settings.proxy && settings.ownProxy == null && MediaFlow.configured()) MediaFlow.wake(scope)
-        val provider = client.providers().firstOrNull { it.providerId == hless.providerId }
+        val provider = providers.get().firstOrNull { it.providerId == hless.providerId }
             ?: return StreamResult(emptyList(), true)
         if (!askProvider(provider.name, settings.rank)) return StreamResult(emptyList(), true)
         val details = client.details(hless.providerId, hless.url, timeoutMs = 20_000)
@@ -313,8 +320,8 @@ class StreamServiceImpl(
      * for the following ones, for at most [gateHoldMs] and not for the details. A provider whose
      * page is already known never queues.
      */
-    private suspend fun <T> withSearchPlace(block: suspend (EngineClient) -> T): T = coroutineScope {
-        val place = SearchPlace(this)
+    private suspend fun <T> withSearchPlace(queued: (Boolean) -> Unit = {}, block: suspend (EngineClient) -> T): T = coroutineScope {
+        val place = SearchPlace(this, queued)
         try {
             block(place)
         } finally {
@@ -322,7 +329,11 @@ class StreamServiceImpl(
         }
     }
 
-    private inner class SearchPlace(private val scope: CoroutineScope) : EngineClient by client {
+    private inner class SearchPlace(
+        private val scope: CoroutineScope,
+        /** Told true while waiting for the place, false once it is held. */
+        private val queued: (Boolean) -> Unit,
+    ) : EngineClient by client {
         private var asked = false
         private var timer: Job? = null
         private val held = AtomicBoolean(false)
@@ -330,7 +341,9 @@ class StreamServiceImpl(
         override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
             if (!asked) {
                 asked = true
+                queued(true)
                 searchGate.acquire()
+                queued(false)
                 held.set(true)
                 timer = scope.launch {
                     delay(gateHoldMs)
@@ -377,8 +390,8 @@ class StreamServiceImpl(
             }
         }
         try {
-            withTimeout(PROVIDER_TIMEOUT_MS) {
-                val data = withSearchPlace { placed ->
+            withTimeout(providerTimeoutMs) {
+                val data = withSearchPlace({ task.queued = it }) { placed ->
                     resolveData(placed, provider.providerId, type, parsedId, info, timeoutMs = 20_000, cache = matches) {
                         // Having the title is not enough: what counts is whether links come of it.
                         if (it == SearchOutcome.HIT) found = true else record(it)
@@ -395,8 +408,13 @@ class StreamServiceImpl(
                 if (!task.hasLinks) record(SearchOutcome.FAIL)
             }
         } catch (e: TimeoutCancellationException) {
-            record(SearchOutcome.FAIL)
-            println("hless: ${provider.name} timed out")
+            if (task.queued) {
+                // Never asked: the line for the search places was too long, not the provider's fault.
+                println("hless: ${provider.name} timed out waiting for a search place")
+            } else {
+                record(SearchOutcome.FAIL)
+                println("hless: ${provider.name} timed out")
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -460,7 +478,8 @@ class StreamServiceImpl(
     /**
      * Waits for the providers that matter. Answers when
      *  1. every provider is done: complete; or
-     *  2. every [relevant] provider is done (the dormant ones keep going for the next request); or
+     *  2. every [relevant] provider is done and something was found (the dormant ones keep going
+     *     for the next request); with nothing found, the dormant ones are waited for as in 3; or
      *  3. the deadline passed; or
      *  4. the minimum wait passed, at least one provider has links, no provider that
      *     usually delivers is still working, none that already found the title is
@@ -468,10 +487,11 @@ class StreamServiceImpl(
      *     already has probed links to show), and nothing has happened for the quiet period.
      * Returns whether every provider is done.
      */
-    private suspend fun settle(wanted: List<ProviderTask>, relevant: List<ProviderTask>, started: Long): Boolean {
+    private suspend fun settle(wanted: List<ProviderTask>, relevant: List<ProviderTask>, started: Long, deadlineMs: Long): Boolean {
         while (true) {
             if (wanted.all { it.finishedAt != 0L }) return true
-            if (relevant.all { it.finishedAt != 0L }) return false
+            // Only with something to show: an empty answer waits for the dormant ones too (deadline rules below).
+            if (relevant.all { it.finishedAt != 0L } && wanted.any { it.hasLinks }) return false
             val now = clock()
             val elapsed = now - started
             if (elapsed >= deadlineMs) {
@@ -512,7 +532,6 @@ class StreamServiceImpl(
     companion object {
         private const val TASK_TTL = 5 * 60_000L
         private const val EMPTY_TTL = 30_000L
-        private const val PROVIDER_TIMEOUT_MS = 45_000L
         private const val PROBE_BUDGET_MS = 4_000L
         private const val MAX_RUNNING = 150
         private const val MAX_TASKS = 1_000

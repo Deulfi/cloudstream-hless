@@ -33,6 +33,16 @@ class KitsuTest {
     }
 
     @Test
+    fun `names are compared like every other title`() {
+        // The shared rule: "&" is "and", letters outside a-z count.
+        val info = Kitsu.parse(attributes(
+            """{"titles":{"en":"Cells & Co","en_jp":"Hataraku Saibou"},"canonicalTitle":"Cells and Co"}"""
+        ))
+        assertEquals(listOf("Cells & Co", "Hataraku Saibou"), info?.names)
+        assertEquals(listOf("進撃の巨人"), Kitsu.parse(attributes("""{"canonicalTitle":"進撃の巨人"}"""))?.names)
+    }
+
+    @Test
     fun `no usable title is null`() {
         assertNull(Kitsu.parse(attributes("""{"canonicalTitle":null}""")))
     }

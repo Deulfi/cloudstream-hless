@@ -479,7 +479,7 @@ class AddonServerTest {
             assertEquals("https://hless.example", json["publicUrl"]!!.jsonPrimitive.content)
             val defaults = json["defaults"]!!.jsonObject
             assertEquals(
-                setOf("langs", "minH", "maxH", "first", "sort", "perProv", "total", "variants", "flags", "icons", "proxy", "smart", "hint", "order", "hostOff"),
+                setOf("langs", "minH", "maxH", "first", "sort", "perProv", "total", "variants", "flags", "icons", "proxy", "smart", "hint", "order", "hostOff", "wait"),
                 defaults.keys,
             )
             assertEquals("720", defaults["minH"]!!.jsonPrimitive.content)

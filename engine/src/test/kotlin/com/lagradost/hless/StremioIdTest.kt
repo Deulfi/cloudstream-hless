@@ -67,4 +67,10 @@ class StremioIdTest {
         assertNull(parseStremioId("anime", "kitsu:123:4:5"))
         assertNull(parseStremioId("anime", "tt1111111"))
     }
+
+    @Test
+    fun `a kitsu episode number too big for an int is not an id`() {
+        assertNull(parseStremioId("series", "kitsu:1:99999999999"))
+        assertNull(parseStremioId("anime", "kitsu:1:99999999999"))
+    }
 }

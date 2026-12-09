@@ -43,7 +43,7 @@ object Kitsu {
 
     /**
      * The names most useful first: `titles.en`, `titles.en_jp`,
-     * `canonicalTitle`, without nulls and duplicates (by [normalize]).
+     * `canonicalTitle`, without nulls and duplicates (by the shared [com.lagradost.hless.normalize]).
      * Returns null when the entry has no usable title.
      */
     fun parse(attributes: JsonObject): TitleInfo? {
@@ -66,10 +66,6 @@ object Kitsu {
     /** The string value of a JSON string, or null for other elements. */
     private fun string(element: JsonElement?): String? =
         (element as? JsonPrimitive)?.takeIf { it.isString }?.content
-
-    /** Lowercase, keep letters and digits. */
-    fun normalize(name: String): String =
-        name.lowercase().replace(Regex("""[^a-z0-9]"""), "")
 }
 
 /**

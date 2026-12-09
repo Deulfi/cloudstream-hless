@@ -117,6 +117,8 @@
       </select></div>
     <div class="row"><label for="perProv">Per provider</label><input type="number" id="perProv" min="1" max="20"></div>
     <div class="row"><label for="total">In total</label><input type="number" id="total" min="1" max="100"></div>
+    <div class="row"><label for="wait">Wait for slow providers</label><select id="wait"></select></div>
+    <p class="hint">Shorter: the list comes sooner with fewer streams; open the title again for the rest. Longer: fewer reopens, more waiting.</p>
   </section>
 
   <section>
@@ -226,7 +228,8 @@
       smart: pick('smart') !== false, hint: pick('hint') !== false,
       sort: pick('sort'), perProv: pick('perProv'), total: pick('total'),
       variants: pick('variants'), flags: pick('flags'), icons: pick('icons'), proxy: pick('proxy'),
-      mfUrl: saved.mfUrl || '', mfPw: saved.mfPw || ''
+      mfUrl: saved.mfUrl || '', mfPw: saved.mfPw || '',
+      wait: typeof saved.wait === 'number' ? saved.wait : null
     };
     st.mfMode = saved.mfUrl && saved.mfPw ? 'own' : (!server.mediaflow || st.proxy === false ? 'none' : 'server');
   }
@@ -401,6 +404,7 @@
     if (st.hint !== d.hint) out.hint = st.hint;
     if (!same(st.hostOff, d.hostOff)) out.hostOff = st.hostOff;
     ['sort', 'perProv', 'total', 'variants', 'flags', 'icons'].forEach(function (k) { if (st[k] !== d[k]) out[k] = st[k]; });
+    if (st.wait !== null && st.wait !== d.wait) out.wait = st.wait;
     if (st.mfMode === 'none') { if (server.mediaflow) out.proxy = false; }
     else if (st.mfMode === 'own') {
       if (st.mfUrl.trim() && st.mfPw) { out.mfUrl = st.mfUrl.trim(); out.mfPw = st.mfPw; }
@@ -436,6 +440,18 @@
       $(k).checked = !!st[k];
       $(k).addEventListener('change', function () { st[k] = this.checked; changed(); });
     });
+    // Quick and thorough only where they differ from the server's wait in the right direction.
+    var wait = $('wait'), normal = server.defaults.wait;
+    [[6, 'Quick (6 s)'], [null, 'Normal (' + normal + ' s)'], [25, 'Thorough (25 s)']].forEach(function (w) {
+      if (w[0] === 6 && !(6 < normal)) return;
+      if (w[0] === 25 && !(25 > normal)) return;
+      var o = document.createElement('option'); o.value = w[0] === null ? '' : String(w[0]); o.textContent = w[1]; wait.appendChild(o);
+    });
+    if (st.wait !== null && !wait.querySelector('option[value="' + st.wait + '"]')) {
+      var own = document.createElement('option'); own.value = String(st.wait); own.textContent = st.wait + ' s'; wait.appendChild(own);
+    }
+    wait.value = st.wait === null ? '' : String(st.wait);
+    wait.addEventListener('change', function () { st.wait = this.value === '' ? null : parseInt(this.value, 10); changed(); });
     var mode = $('mfMode');
     if (server.mediaflow) { var o1 = document.createElement('option'); o1.value = 'server'; o1.textContent = "The server's MediaFlow"; mode.appendChild(o1); }
     var o2 = document.createElement('option'); o2.value = 'own'; o2.textContent = 'My own MediaFlow'; mode.appendChild(o2);
