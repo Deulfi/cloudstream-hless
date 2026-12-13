@@ -134,7 +134,7 @@ not measurements; Docker is not available on the machine this was written on.
 - **Per-extension workers:** every call adds a pipe hop (sub-millisecond)
   and DTO re-sanitising, which is negligible, but the pool is the problem.
   hless sends **every** stream request to every installed provider at once
-  (the README's "150 provider searches running at once"). With a cap of 12
+  (up to 150 at once, `MAX_RUNNING` in `StreamServiceImpl`). With a cap of 12
   running workers and 100 providers, almost every search waits for capacity
   (`capacityWaitMs` = 10 s, close to `HLESS_DEADLINE_MS` = 15 s) and evicts
   idle workers that the next search then cold-starts again. Raising the cap

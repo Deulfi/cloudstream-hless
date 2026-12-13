@@ -46,9 +46,12 @@ class BootstrapTest {
         private val catalog: List<RepoPluginDto> = emptyList(),
         private val consentFirst: Boolean = false,
         private val fail: EngineException? = null,
+        /** The address the engine stores a repository under, when it is not the one given. */
+        private val resolvesTo: String? = null,
     ) : EngineClient {
         val calls = mutableListOf<String>()
         var consented = false
+        var installedFrom: String? = null
 
         override suspend fun health(): HealthDto = HealthDto(uptimeMs = 0, providersLoaded = 0)
         override suspend fun awaitReady(timeoutMs: Long) {}
@@ -62,14 +65,15 @@ class BootstrapTest {
             LinksResponseDto(provider = "p")
         override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
         override suspend fun syncRepo(url: String, installAll: Boolean, timeoutMs: Long) =
-            RepositoryDto(name = "r", url = url, status = "ok")
+            RepositoryDto(name = "r", url = resolvesTo ?: url, status = "ok")
         override suspend fun consent(url: String, timeoutMs: Long) {
             calls += "consent"
             consented = true
         }
-        override suspend fun repoPlugins(url: String, timeoutMs: Long) = catalog
+        override suspend fun repoPlugins(url: String, timeoutMs: Long) = if (url == (resolvesTo ?: url)) catalog else emptyList()
         override suspend fun install(repoUrl: String, internalName: String, timeoutMs: Long): PluginDto {
             calls += "install:$internalName"
+            installedFrom = repoUrl
             fail?.let { throw it }
             if (consentFirst && !consented) throw EngineException(403, "consent_required", "consent first")
             return PluginDto(id = internalName, name = internalName, internalName = internalName)
@@ -106,6 +110,14 @@ class BootstrapTest {
         val client = FakeClient().also { it.autoUpdateFails = true }
         bootstrap(client, autoUpdate = true)   // must not throw
         assertEquals(listOf("autoUpdate:true"), client.calls)
+    }
+
+    @Test
+    fun `a short code or link installs from the address it resolves to`() = runBlocking {
+        val client = FakeClient(catalog = listOf(plugin("a")), resolvesTo = "https://example.org/repo.json")
+        syncAndInstall(client, "cloudstreamrepo://example.org/repo.json")
+        assertEquals(listOf("install:a"), client.calls)
+        assertEquals("https://example.org/repo.json", client.installedFrom)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.lagradost.hless
 
 import com.lagradost.macos.models.RepoPluginDto
+import com.lagradost.macos.models.RepositoryDto
 import kotlinx.coroutines.delay
 
 /**
@@ -28,11 +29,12 @@ suspend fun bootstrap(client: EngineClient, autoUpdate: Boolean = Config.extensi
     logPlugins(client)
 }
 
-private suspend fun syncAndInstall(client: EngineClient, url: String) {
-    try {
-        syncRepo(client, url)
+internal suspend fun syncAndInstall(client: EngineClient, address: String) {
+    // The engine knows a repository only by its resolved URL, not by the short code or link that led there.
+    val url = try {
+        syncRepo(client, address).url
     } catch (e: Exception) {
-        println("hless: repo $url failed: ${e.message}")
+        println("hless: repo $address failed: ${e.message}")
         return
     }
     val catalog = try {
@@ -57,7 +59,7 @@ private suspend fun syncAndInstall(client: EngineClient, url: String) {
     }
 }
 
-private suspend fun syncRepo(client: EngineClient, url: String) {
+private suspend fun syncRepo(client: EngineClient, url: String): RepositoryDto =
     try {
         client.syncRepo(url, installAll = false)
     } catch (e: EngineException) {
@@ -65,7 +67,6 @@ private suspend fun syncRepo(client: EngineClient, url: String) {
         client.consent(url)
         client.syncRepo(url, installAll = false)
     }
-}
 
 /**
  * The engine gates installs behind per-repo consent, but not syncs, so the
