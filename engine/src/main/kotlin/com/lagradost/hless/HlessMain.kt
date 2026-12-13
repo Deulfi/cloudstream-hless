@@ -66,7 +66,8 @@ private fun startEngine(token: String) {
             choice.warning?.let { println("hless: WARNING: $it") }
             // Extensions run in this process, without a sandbox or the worker egress proxy: keep their
             // traffic (and that of the pages they follow) off loopback and the LAN unless told otherwise.
-            com.lagradost.macos.network.PublicEgress.enabled = !Config.extensionsLan
+            com.lagradost.macos.network.PublicEgress.configure(allowLan = Config.extensionsLan)
+            com.lagradost.macos.SolveBridge.solverAgent = null
             // The engine is started in-process with its own bearer token, handed over
             // via argv (SEC-02 warns but accepts; stdin is for external supervisors).
             Thread({

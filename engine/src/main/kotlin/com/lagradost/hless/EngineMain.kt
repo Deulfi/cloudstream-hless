@@ -7,8 +7,10 @@ package com.lagradost.hless
  */
 fun main(args: Array<String>) {
     System.setProperty("java.awt.headless", "true")
-    com.lagradost.macos.network.PublicEgress.enabled =
-        System.getProperty(EngineSandbox.PUBLIC_EGRESS_PROPERTY) != "false"
+    com.lagradost.macos.network.PublicEgress.configure(
+        allowLan = System.getProperty(EngineSandbox.PUBLIC_EGRESS_PROPERTY) == "false",
+    )
+    com.lagradost.macos.SolveBridge.solverAgent = null
     IdleMemory.start()
     com.lagradost.macos.main(args)
 }

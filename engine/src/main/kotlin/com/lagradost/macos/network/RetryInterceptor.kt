@@ -31,11 +31,12 @@ class RetryInterceptor(
                 // never resurrect work the caller abandoned. Timeouts are the
                 // exception — they are exactly what a retry is for.
                 val cancelled = e is InterruptedIOException && e !is SocketTimeoutException
-                if (cancelled || chain.call().isCanceled() || attempt >= maxRetries) throw e
+                // A refused local destination is a decision, not a hiccup.
+                if (cancelled || e is LocalDestinationRefused || chain.call().isCanceled() || attempt >= maxRetries) throw e
                 attempt++
                 com.lagradost.macos.DaemonLog.info(
                     "network.retry",
-                    mapOf("host" to request.url.host, "attempt" to attempt, "error" to (e.javaClass.simpleName)),
+                    mapOf("attempt" to attempt, "error" to (e.javaClass.simpleName)),
                 )
                 sleeper(Random.nextLong(backoffMs.first, backoffMs.last + 1))
             }

@@ -24,6 +24,15 @@ object PublicEgress {
     @Volatile
     var enabled: Boolean = false
 
+    /**
+     * For an embedder, before [com.lagradost.macos.NetworkSetup.install]. [LocalDestinationGuard] is on every
+     * provider client and refuses private addresses by itself, so [allowLan] opens it too.
+     */
+    fun configure(allowLan: Boolean) {
+        enabled = !allowLan
+        if (allowLan) LocalDestinationGuard.allowed = { true }
+    }
+
     private val allowed: (InetAddress) -> Boolean = RepositoryTransport::isPublicAddress
 
     fun dns(delegate: Dns): Dns = Dns { hostname ->
