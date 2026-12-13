@@ -26,9 +26,39 @@ The first lookup reported advisories against nine packed components.
 | jackson-databind, jackson-core | — | 2.13.5 | **Mitigated: 10 advisories** are fixed only in 2.15/2.18+. Triaged as `mitigated-by-isolation` (SEC-09): isolated worker sandboxes, call deadlines, memory limits, and non-reliance by the daemon control plane prevent denial-of-service escalation. |
 | jackson-databind | — | 2.13.5 | 3 advisories not applicable: they concern polymorphic type validators / default typing, which engine code does not enable (checked by search) |
 | jsoup | 1.22.2 | 1.22.2 | Not applicable: the advisory is in jsoup's `Cleaner`; neither the engine nor the shared library calls `Jsoup.clean`, `Cleaner` or `Safelist`. Fixed in 1.23.1, which belongs to the shared catalog |
-| jsoup | 1.22.2 | 1.22.2 | **Mitigated** (GHSA-65r4-943x-97jj, reviewed 2026-10-09): memory exhaustion in jsoup's XML tree builder. The engine does not use jsoup and the shared library never selects the XML parser; only an extension parsing hostile XML itself can reach it, inside a memory-capped sandboxed worker. Fixed in 1.23.2, which belongs to the shared catalog |
+| jsoup | 1.22.2 | 1.22.2 | **Mitigated** (GHSA-65r4-943x-97jj, reviewed 2026-10-09): memory exhaustion in jsoup's XML tree builder. The engine parses HTML with jsoup only for `POST /extract` (trailers), never as XML, and the shared library never selects the XML parser; only an extension parsing hostile XML itself can reach it, inside a memory-capped sandboxed worker. Fixed in 1.23.2, which belongs to the shared catalog |
 
 After these changes the full daemon suite passed (337 tests, 3 skipped).
+
+### Updates for 1.2.0 (11 December 2026)
+
+Checked against each project's own releases, tags and Maven Central.
+OSV could not be reached from the session, so CI's advisory step is the
+first full lookup of this set.
+
+| Component | Was | Now | Why |
+|---|---|---|---|
+| Ktor (engine server) | 3.5.0 | 3.5.3 | Patch release with the 3.5 line's security fixes (request decompression limits, WebSockets inflate limit, header and multipart parsing). Brings kotlinx-io 0.9.1 and com.typesafe:config 1.4.9 |
+| Netty (daemon-local BOM) | 4.2.18.Final | 4.2.22.Final | 4.2.19 and 4.2.20 fix 26 advisories between them, several in netty-buffer, codec-http, codec-http2 and handler. No new runtime dependencies |
+| dex2jar (dex-tools) | 2.4.38 | 2.4.39 | Two translation fixes; ASM 9.11.1 |
+| FFmpeg | 9.0.2 | 9.0.3 | Bug-fix release with fixes for out-of-bounds reads and writes |
+| fribidi | 1.0.17 | 1.0.18 | Out-of-bounds write and read, unchecked allocations |
+| HarfBuzz | 14.5.0 | 14.6.0 | Deadlock with FreeType font functions (regression in 14.5.0), overflows on malformed fonts |
+| softprops/action-gh-release | 3.0.4 | 3.0.5 | Bug fixes; still pinned by commit |
+| gradle/actions/setup-gradle | 6.4.1 | 6.5.0 | The action's own vulnerable npm dependencies; still pinned by commit |
+
+Left as they are, on purpose:
+
+- **Ktor 3.6.x:** adds server auth, sessions, OpenAPI, HTTP/3 with a native
+  QUIC library and a different kotlinx-datetime to the classpath extensions
+  see. 3.5.3 carries the same security fixes. The shared catalog still
+  matches the Android app's major and minor version (3.5).
+- **Gson 2.15.0:** no security fix, and it changes behaviour extensions can
+  see (default `Map` type, `InetAddress` parsing, unpaired surrogates). The
+  Android app ships 2.11.0.
+- **jsoup 1.23.x, Jackson 2.13.5:** belong to the shared catalog and the
+  extension ABI; their advisories are triaged above.
+- **OkHttp 5.5:** no security fix since 5.3.2.
 
 ### Jackson Triage Decision (SEC-09: Mitigated by Isolation)
 
