@@ -10,6 +10,7 @@ fun main(args: Array<String>) {
     com.lagradost.macos.network.PublicEgress.configure(
         allowLan = System.getProperty(EngineSandbox.PUBLIC_EGRESS_PROPERTY) == "false",
     )
+    com.lagradost.macos.SolveBridge.solverAgent = null
     IdleMemory.start()
     com.lagradost.macos.main(args)
 }

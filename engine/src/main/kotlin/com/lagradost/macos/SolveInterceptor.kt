@@ -36,7 +36,7 @@ class SolveInterceptor : Interceptor {
             ?.let { cached ->
                 request.newBuilder()
                     .header("Cookie", mergeCookies(request.header("Cookie"), cached, overlayWins = false))
-                    .header("User-Agent", SolveBridge.SOLVER_USER_AGENT)
+                    .apply { SolveBridge.solverAgent?.let { header("User-Agent", it) } }
                     .build()
             }
             ?: request
@@ -61,7 +61,8 @@ class SolveInterceptor : Interceptor {
         // The app's WebKit solves as the browser it is, never as the
         // extension's Chrome (or OkHttp's own) agent: Cloudflare does not
         // clear a page whose agent and engine disagree.
-        val agent = SolveBridge.SOLVER_USER_AGENT
+        // hless: as the request's own agent, which OkHttp fills in when it has none.
+        val agent = SolveBridge.solverAgent ?: prepared.header("User-Agent") ?: "okhttp/${okhttp3.OkHttp.VERSION}"
         val target = prepared.url.toString()
         val cookieHeader = if (!prepared.url.isHttps) {
             // WebKit solver and SolveBridge require an HTTPS origin; skip solving for plain HTTP.
@@ -80,7 +81,7 @@ class SolveInterceptor : Interceptor {
             }.getOrNull()
         } else {
             val solved = kotlinx.coroutines.runBlocking {
-                SolveBridge.solveOnce(target, sentClearance) { SolveBridge.awaitSolution(SolveBridge.newTask(target))?.cookies }
+                SolveBridge.solveOnce(target, sentClearance) { SolveBridge.awaitSolution(SolveBridge.newTask(target, userAgent = agent))?.cookies }
             }
             (solved ?: SolveBridge.cookieHeaderFor(target))
                 ?.takeIf(SolveBridge::validCookieHeader)
@@ -93,7 +94,7 @@ class SolveInterceptor : Interceptor {
                     // Same request, same origin: the provider's session cookies
                     // stay; only the cookies the solver returned are replaced.
                     .header("Cookie", mergeCookies(prepared.header("Cookie"), cookieHeader, overlayWins = true))
-                    .header("User-Agent", SolveBridge.SOLVER_USER_AGENT)
+                    .apply { SolveBridge.solverAgent?.let { header("User-Agent", it) } }
                     .header(RETRY_HEADER, "1")
                     .build(),
             )

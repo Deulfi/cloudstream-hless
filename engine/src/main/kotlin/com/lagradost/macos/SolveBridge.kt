@@ -59,6 +59,10 @@ object SolveBridge {
     const val SOLVER_USER_AGENT =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+    // hless: null, set at our start: every challenge is solved as the request's own agent, and the
+    // request keeps it. Our solver can present any agent; the app's WebKit only its own.
+    @Volatile var solverAgent: String? = SOLVER_USER_AGENT
+
     private val pending = ConcurrentHashMap<String, PendingTask>()
 
     /** Solves in progress in this process, by origin: requests to one site share one. */
@@ -79,6 +83,9 @@ object SolveBridge {
      * to the solver's browser, not to a worker.
      */
     suspend fun solveOnce(url: String, sent: String? = null, solve: suspend () -> String?): String? {
+        // hless: a clearance holds only for the agent that earned it, so nothing is shared here when
+        // agents differ; SolverLoop shares a solve between the requests of one site and agent.
+        if (solverAgent == null) return solve()
         val key = origin(url) ?: return solve()
         cookieHeaderFor(url)?.takeIf { it != sent }?.let {
             DaemonLog.info("solve.reused")
@@ -130,12 +137,13 @@ object SolveBridge {
     private const val COOKIE_LIFETIME_MS = 30 * 60_000L
     private const val MAX_PENDING = 32
 
-    fun newTask(targetUrl: String, shared: Boolean = true): PendingTask = synchronized(pending) {
+    fun newTask(targetUrl: String, shared: Boolean = true, userAgent: String? = solverAgent): PendingTask = synchronized(pending) {
         require(origin(targetUrl) != null) { "Challenge target must be an HTTPS URL" }
         listPending()
         check(pending.size < MAX_PENDING) { "Too many pending challenges" }
         val taskId = UUID.randomUUID().toString()
-        val task = PendingTask(taskId, targetUrl, System.currentTimeMillis(), CompletableDeferred(), SOLVER_USER_AGENT, shared)
+        val agent = userAgent?.takeIf { it.length <= 512 && it.none { c -> c < ' ' || c == '\u007f' } }
+        val task = PendingTask(taskId, targetUrl, System.currentTimeMillis(), CompletableDeferred(), agent, shared)
         pending[taskId] = task
         Metrics.recordSolveCreated()
         DaemonLog.info("solve.parked", mapOf("taskId" to taskId))
