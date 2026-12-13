@@ -57,4 +57,20 @@ class PublicEgressTest {
             assertEquals(0, received.get(), "no request byte may reach a private address")
         }
     }
+
+    @Test
+    fun `allowing the local network opens upstream's guard too`() {
+        val guard = LocalDestinationGuard.allowed
+        val enabled = PublicEgress.enabled
+        val lan = InetAddress.getByName("192.168.1.10")
+        try {
+            PublicEgress.configure(allowLan = false)
+            assertEquals(true to false, PublicEgress.enabled to LocalDestinationGuard.allowed(lan))
+            PublicEgress.configure(allowLan = true)
+            assertEquals(false to true, PublicEgress.enabled to LocalDestinationGuard.allowed(lan))
+        } finally {
+            LocalDestinationGuard.allowed = guard
+            PublicEgress.enabled = enabled
+        }
+    }
 }
