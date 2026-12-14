@@ -38,6 +38,24 @@ class HostCooldownTest {
         assertEquals(true, cooldown.cooling("a.example"))
     }
 
+    @Test
+    fun `each failure in a row doubles the pause up to two hours, and a solve starts over`() {
+        val now = AtomicLong(0)
+        val cooldown = HostCooldown(10 * 60_000L) { now.get() }
+        val minutes = List(6) { cooldown.failed("a.example").also(now::addAndGet) / 60_000 }
+        assertEquals(listOf(10L, 20L, 40L, 80L, 120L, 120L), minutes)
+        assertEquals(false, cooldown.cooling("a.example"))
+        assertEquals(10 * 60_000L, cooldown.failed("b.example"))
+        cooldown.solved("a.example")
+        assertEquals(10 * 60_000L, cooldown.failed("a.example"))
+    }
+
+    @Test
+    fun `a cooldown set longer than two hours is kept`() {
+        val cooldown = HostCooldown(180 * 60_000L) { 0L }
+        assertEquals(listOf(180L, 180L), List(2) { cooldown.failed("a.example") / 60_000 })
+    }
+
     private fun cookies(vararg c: Triple<String, String, String?>) = kotlinx.serialization.json.JsonArray(
         c.map { (name, value, domain) ->
             kotlinx.serialization.json.buildJsonObject {

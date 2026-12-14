@@ -22,7 +22,8 @@ class SolverLoopSharedTest {
         error("not used: ${method.name}")
     } as EngineClient
 
-    private fun answers(solverReply: String): Pair<Map<String, String>, Int> = runBlocking {
+    /** Three tasks at once, and [later] ones when those are answered. A null [solverReply]: it hangs up past its own time limit. */
+    private fun answers(solverReply: String?, later: List<String> = emptyList()): Pair<Map<String, String>, Int> = runBlocking {
         val solves = AtomicInteger()
         val threads = Executors.newCachedThreadPool()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -30,7 +31,7 @@ class SolverLoopSharedTest {
             createContext("/v1") { exchange ->
                 solves.incrementAndGet()
                 Thread.sleep(300)
-                val body = solverReply.toByteArray()
+                val body = solverReply?.toByteArray() ?: return@createContext exchange.close()
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
             }
@@ -41,7 +42,8 @@ class SolverLoopSharedTest {
         val client = object : EngineClient by unused {
             override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> {
                 delay(20)
-                return ids.filterNot(answered::containsKey).map { SolvePendingDto(taskId = it, targetUrl = "https://shared-solve.example/$it", ageMs = 50, userAgent = "ua") }
+                val (open, age) = if (answered.size < ids.size) ids to 50L else later to 0L
+                return open.filterNot(answered::containsKey).map { SolvePendingDto(taskId = it, targetUrl = "https://shared-solve.example/$it", ageMs = age, userAgent = "ua") }
             }
             override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {
                 answered[taskId] = cookies
@@ -49,8 +51,8 @@ class SolverLoopSharedTest {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            SolverLoop(client, "http://127.0.0.1:${server.address.port}", timeoutMs = 5_000, maxConcurrent = 3, cooldownMs = 60_000).start(scope)
-            withTimeout(10_000) { while (answered.size < 3) delay(20) }
+            SolverLoop(client, "http://127.0.0.1:${server.address.port}", timeoutMs = 200, maxConcurrent = 3, cooldownMs = 60_000).start(scope)
+            withTimeout(10_000) { while (answered.size < ids.size + later.size) delay(20) }
             answered.toMap() to solves.get()
         } finally {
             scope.cancel()
@@ -70,6 +72,13 @@ class SolverLoopSharedTest {
     @Test
     fun `a failed solve is not repeated for the tasks that waited for it`() {
         val (answered, solves) = answers("""{"status":"error","message":"no"}""")
+        assertEquals(setOf("hless-giveup=1"), answered.values.toSet())
+        assertEquals(1, solves)
+    }
+
+    @Test
+    fun `a site the solver hangs on is not sent to it again right away`() {
+        val (answered, solves) = answers(solverReply = null, later = listOf("4"))
         assertEquals(setOf("hless-giveup=1"), answered.values.toSet())
         assertEquals(1, solves)
     }

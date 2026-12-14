@@ -31,18 +31,23 @@ import java.util.concurrent.TimeUnit
 /**
  * Remembers hosts the solver could not solve, so a doomed host does not keep
  * the solver's worker busy (a single-worker solver spends 12-15 s on every
- * failed attempt) while solvable hosts wait behind it. Pure and clock-driven
- * so it can be tested.
+ * failed attempt) while solvable hosts wait behind it. Each failure in a row
+ * doubles the pause, up to two hours. Pure and clock-driven so it can be tested.
  */
 class HostCooldown(private val cooldownMs: Long, private val clock: () -> Long = System::currentTimeMillis) {
     private val until = ConcurrentHashMap<String, Long>()
+    private val pauses = ConcurrentHashMap<String, Long>()
 
-    fun failed(host: String) {
-        until[host] = clock() + cooldownMs
+    /** Returns how long [host] is left alone now. */
+    fun failed(host: String): Long {
+        val pause = pauses.merge(host, cooldownMs) { last, _ -> minOf(last * 2, maxOf(cooldownMs, MAX_PAUSE_MS)) }!!
+        until[host] = clock() + pause
+        return pause
     }
 
     fun solved(host: String) {
         until.remove(host)
+        pauses.remove(host)
     }
 
     fun cooling(host: String): Boolean {
@@ -52,6 +57,10 @@ class HostCooldown(private val cooldownMs: Long, private val clock: () -> Long =
             return false
         }
         return true
+    }
+
+    private companion object {
+        const val MAX_PAUSE_MS = 2 * 60 * 60_000L
     }
 }
 
@@ -115,8 +124,8 @@ internal fun readSolverAnswer(host: String, body: String): SolverAnswer {
  *
  * - Concurrency follows the solver: [maxConcurrent] if positive, else the
  *   `workers` its `/health` reports, else 2.
- * - A host that failed is left alone for [cooldownMs] (its tasks expire in the
- *   engine by themselves).
+ * - A host that failed is left alone for [cooldownMs], longer with each failure
+ *   in a row (its tasks expire in the engine by themselves).
  * - The HTTP call is bounded by the solver's own `maxTimeout` plus a margin.
  * - Only the host of a task is logged, never its URL.
  */
@@ -219,6 +228,7 @@ class SolverLoop(
             put("maxTimeout", timeoutMs)
             if (task.userAgent != null) put("userAgent", task.userAgent)
         }
+        val askedAt = System.currentTimeMillis()
         val solved = try {
             withContext(Dispatchers.IO) { requestSolution(task, host, body.toString()) }
         } catch (e: CancellationException) {
@@ -232,10 +242,10 @@ class SolverLoop(
             cooldown.solved(host)
             BlockedHosts.unblock(host)
             return solved.cookies
-        } else if (solved == SolveOutcome.Refused) {
-            cooldown.failed(host)
+        } else if (solved == SolveOutcome.Refused || System.currentTimeMillis() - askedAt >= timeoutMs) {
+            // No answer within the time limit counts as well: the solver got stuck on this site.
             // The providers of this site are left alone for as long: see BlockedHosts.
-            BlockedHosts.block(host, cooldownMs)
+            BlockedHosts.block(host, cooldown.failed(host))
             answer(task, GIVE_UP_COOKIE)
         } else {
             // The solver could not be reached at all (a name that does not resolve, a stopped

@@ -118,7 +118,7 @@ are only defaults; the configuration page can change them for each link.
 | `HLESS_MEDIAFLOW_ENCRYPT` | `true` | Give players encrypted MediaFlow links that expire after 12 hours instead of links with the password in them. |
 | `HLESS_SOLVER_URL` | none | See [Optional services](#optional-services). |
 | `HLESS_SOLVER_TIMEOUT_MS` | `60000` | Longest time for one Cloudflare check. |
-| `HLESS_SOLVER_COOLDOWN_MS` | `600000` | How long to leave a site alone after a failed check. |
+| `HLESS_SOLVER_COOLDOWN_MS` | `600000` | How long to leave a site alone after a failed check. Each further failure doubles it, up to two hours. |
 | `HLESS_SOLVER_CONCURRENCY` | `0` | Checks at the same time. `0` uses the solver's own limit. |
 | `HLESS_TMDB_KEY` | none | See [Optional services](#optional-services). |
 | `HLESS_RATE_LIMIT` | `0`, shared: `30` | Stream requests per minute for each address, ten times that for catalogs. `0` is no limit. |
