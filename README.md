@@ -131,7 +131,7 @@ are only defaults; the configuration page can change them for each link.
 | `HLESS_ENGINE_HEAP_MB` | two thirds of the heap | The part of the heap for the extensions when they run in the sandbox. |
 | `HLESS_RUN_AS_ROOT` | `false` | The container switches to a normal user at start. `true` stays root. |
 | `HLESS_PORT` | `7000` | Port of the addon. |
-| `HLESS_NAME` | `Hless` | Name shown in Stremio. Another name also gives the addon its own id, so a second install can be added next to the first. |
+| `HLESS_NAME` | `Hless` | Name shown in Stremio, e.g. to tell a second install apart. |
 | `HLESS_ENGINE_PORT` | `17171` | Internal port, only open on `127.0.0.1`. |
 
 </details>

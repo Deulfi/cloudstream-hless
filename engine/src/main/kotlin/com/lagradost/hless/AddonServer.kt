@@ -446,14 +446,8 @@ private fun videos(hless: HlessId, details: DetailsDto): List<JsonObject> =
             }
         }
 
-/** Stremio keeps one addon per id: another name gets its own, so both installs can be added. */
-internal fun addonId(name: String): String {
-    val slug = name.lowercase().filter { it.isLetterOrDigit() }
-    return if (slug == "hless" || slug.isEmpty()) "community.cloudstream.hless" else "community.cloudstream.hless.$slug"
-}
-
 private fun manifest(providers: List<ProviderInfoDto>, logo: String): JsonObject = buildJsonObject {
-    put("id", addonId(Config.addonName))
+    put("id", "community.cloudstream.hless")
     put("version", ADDON_VERSION)
     put("name", Config.addonName)
     put("logo", logo)
