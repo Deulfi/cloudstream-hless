@@ -61,7 +61,7 @@ class ServerInfo(
     val waitS: Long = 15,
 )
 
-const val ADDON_VERSION: String = "0.4.9"
+const val ADDON_VERSION: String = "0.4.10"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
