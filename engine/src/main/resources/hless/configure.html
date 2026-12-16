@@ -419,6 +419,8 @@
     var url = origin + base + seg + '/manifest.json';
     $('url').value = url;
     $('open').href = url.replace(/^https?:\/\//, 'stremio://');
+    // Keeps the choices in the page's own address, so a reload shows them instead of the old link's.
+    history.replaceState(null, '', base + seg + '/configure');
   }
 
   function bind() {
