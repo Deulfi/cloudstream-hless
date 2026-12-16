@@ -1,6 +1,7 @@
 package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
+import com.lagradost.macos.models.EpisodeDto
 import com.lagradost.macos.models.HealthDto
 import com.lagradost.macos.models.HomePageDto
 import com.lagradost.macos.models.LinksResponseDto
@@ -26,6 +27,8 @@ class ResolverTest {
         private val searchMs: Long = 0,
         private val detailsYear: Int? = null,
         private val failWith: String? = null,
+        /** The film comes as its only episode, as Kinoger hands it over. */
+        private val asEpisode: Boolean = false,
     ) : EngineClient {
         val searches = AtomicInteger(0)
         val detailsCalls = AtomicInteger(0)
@@ -40,7 +43,10 @@ class ResolverTest {
             return results
         }
         override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
-            detailsCalls.incrementAndGet().let { DetailsDto(provider = providerId, url = url, name = "n", type = "Movie", movieData = "data", year = detailsYear) }
+            detailsCalls.incrementAndGet().let { DetailsDto(
+                provider = providerId, url = url, name = "n", type = "Movie", year = detailsYear,
+                movieData = "data".takeUnless { asEpisode }, episodes = if (asEpisode) listOf(EpisodeDto(data = "episode-data")) else emptyList(),
+            ) }
         override suspend fun home(providerId: String, page: Int, timeoutMs: Long): HomePageDto = error("not used")
         override suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto = error("not used")
         override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
@@ -50,7 +56,7 @@ class ResolverTest {
         override suspend fun install(repoUrl: String, internalName: String, timeoutMs: Long): PluginDto = error("not used")
         override suspend fun plugins(timeoutMs: Long): List<PluginDto> = emptyList()
         override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
-        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {}
+        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
     }
 
     private fun cache() = MatchCache(JsonFileStore(File(createTempDirectory("hless-resolver").toString(), "m.json"), background = false))
@@ -65,6 +71,12 @@ class ResolverTest {
         assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache))
         assertNull(resolveData(client, "p", "movie", id, info, 5_000, cache))
         assertEquals(1, client.searches.get())   // the name is searched once, then the miss is used
+    }
+
+    @Test
+    fun `a film handed over as its only episode gives that episode's data`() = runBlocking {
+        val client = SearchClient(listOf(SearchResultDto(name = "Some Movie", url = "u", provider = "p", type = "Movie", year = 2020)), asEpisode = true)
+        assertEquals("episode-data", resolveData(client, "p", "movie", id, info, 5_000, cache()))
     }
 
     @Test

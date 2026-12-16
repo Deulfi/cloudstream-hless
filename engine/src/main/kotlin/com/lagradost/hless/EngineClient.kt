@@ -99,8 +99,8 @@ interface EngineClient {
 
     suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto>
 
-    /** Hands solved cookies back to the engine (POST /solve-callback). */
-    suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String)
+    /** Hands solved cookies back to the engine (POST /solve-callback), with the browser the solver presented. */
+    suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String? = null)
 }
 
 class OkHttpEngineClient(
@@ -303,12 +303,12 @@ class OkHttpEngineClient(
         }
     }
 
-    override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {
+    override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {
         request(
             "POST",
             "/solve-callback",
             body = json.encodeToString(
-                SolveCallbackRequestDto(taskId = taskId, targetUrl = targetUrl, cookies = cookies),
+                SolveCallbackRequestDto(taskId = taskId, targetUrl = targetUrl, cookies = cookies, userAgent = userAgent),
             ),
             timeoutMs = 10_000,
         ) {

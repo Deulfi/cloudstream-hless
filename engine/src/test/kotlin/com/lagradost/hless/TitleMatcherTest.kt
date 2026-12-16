@@ -39,6 +39,21 @@ class TitleMatcherTest {
     }
 
     @Test
+    fun `a near name with other numbers is the film only in the same year`() {
+        // Kinoger's name for it; TMDB's German title leaves out the 2.
+        val info = TitleInfo(listOf("Violent Night - Eine Tödliche Bescherung", "Violent Night 2"), 2026)
+        assertEquals("https://example.org/page", pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung", year = 2026)))?.url)
+        assertNull(pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung", year = 2025))))
+        assertNull(pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung", year = null))))
+        // Kinoger gives the year only in the name, followed by a label.
+        assertEquals("https://example.org/page", pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung (2026) Film")))?.url)
+        assertNull(pickMatch(info, "movie", listOf(result("Violent Night (2022) Film"))))
+        // Kinoger calls every search result a series.
+        assertEquals("https://example.org/page", pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung (2026)", type = "TvSeries")))?.url)
+        assertNull(pickMatch(info, "movie", listOf(result("Violent Night 2-Eine tödliche Bescherung", type = "TvSeries"))))
+    }
+
+    @Test
     fun `a sequel is not the film even when the provider gives no year`() {
         val info = TitleInfo(listOf("Spider-Man"), 2002)
         val sequel = SearchResultDto(name = "Spider-Man 2", url = "u", provider = "p", type = "Movie", year = null)
@@ -48,9 +63,14 @@ class TitleMatcherTest {
     }
 
     @Test
-    fun `wrong type is discarded`() {
+    fun `wrong type counts only in the same year, and below the right type`() {
         val info = TitleInfo(listOf("Inception"), 2010)
-        assertNull(pickMatch(info, "movie", listOf(result("Inception", "TvSeries", 2010))))
+        assertNull(pickMatch(info, "movie", listOf(result("Inception", "TvSeries", 2011))))
+        assertNull(pickMatch(info, "movie", listOf(result("Inception", "TvSeries"))))
+        val series = SearchResultDto(name = "Inception", url = "series", provider = "p", type = "TvSeries", year = 2010)
+        val film = SearchResultDto(name = "Inception", url = "film", provider = "p", type = "Movie", year = 2010)
+        assertEquals("series", pickMatch(info, "movie", listOf(series))?.url)
+        assertEquals("film", pickMatch(info, "movie", listOf(series, film))?.url)
     }
 
     @Test

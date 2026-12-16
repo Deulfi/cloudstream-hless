@@ -7,6 +7,8 @@ data class SolveCallbackRequestDto(
     val taskId: String,
     val targetUrl: String? = null,
     val cookies: String,
+    /** hless: the browser the solver presented, when it may not be the one asked for (Byparr presents its own). */
+    val userAgent: String? = null,
 )
 
 /** POST /solve-failed: the app's solver gave up on this task (ENG-16). */

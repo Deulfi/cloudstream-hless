@@ -70,7 +70,8 @@ long string of random letters and digits. Everything then moves to
   adds them. Set `HLESS_MEDIAFLOW_URL` and `HLESS_MEDIAFLOW_PASSWORD`. The player
   connects to this address too, so it must be reachable from there.
 - [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) or a compatible
-  service: gets extensions past Cloudflare checks. Set `HLESS_SOLVER_URL`, e.g.
+  service such as [Byparr](https://github.com/ThePhaseless/Byparr): gets
+  extensions past Cloudflare checks. Set `HLESS_SOLVER_URL`, e.g.
   `http://192.168.1.10:8191`.
 - [TMDB](https://developer.themoviedb.org/docs/getting-started): with an API key,
   Hless also searches for titles by their names in the languages from

@@ -163,7 +163,8 @@ suspend fun resolveData(
         kitsu && id.episode == null -> details.movieData
             ?: details.episodes.singleOrNull()?.data
         kitsu -> pickAnimeEpisode(details, info.names.firstOrNull() ?: "", matchName, id.episode!!)?.data
-        type == "movie" -> details.movieData
+        // Some sites hand a film over as its only episode (Kinoger).
+        type == "movie" -> details.movieData ?: details.episodes.singleOrNull()?.data
         type == "series" && kind == EntryKind.EPISODE ->
             details.movieData ?: pickEpisode(details, id.season!!, id.episode!!)?.data
         type == "series" && kind == EntryKind.SEASON ->

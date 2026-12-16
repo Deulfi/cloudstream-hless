@@ -47,7 +47,12 @@ fun pickMatch(
     var best: SearchResultDto? = null
     var bestScore = 0
     for (result in results) {
-        if (result.type !in wanted) continue
+        // Some sites give the year only in the name: "Violent Night 2-Eine tödliche Bescherung (2026) Film" (Kinoger).
+        val resultYear = result.year ?: TRAILING_YEAR.find(result.name)?.groupValues?.get(1)?.toInt()
+        // Some searches call every result a series (Kinoger) and tell only on the title's page: another
+        // type counts in the same year, for less.
+        val typeOk = result.type in wanted
+        if (!typeOk && (resultYear == null || resultYear != info.year)) continue
         val nameScore = info.names
             .mapNotNull { name ->
                 val normalized = normalize(result.name)
@@ -55,15 +60,16 @@ fun pickMatch(
                 when {
                     normalized == target -> 70
                     // Similar spelling counts only when the numbers agree: "spiderman" is
-                    // 94% of "spiderman2", and a sequel is a different film.
-                    digitsOf(normalized) == digitsOf(target) && FuzzySearch.ratio(normalized, target) >= 92 -> 55
+                    // 94% of "spiderman2", and a sequel is a different film. A sequel comes out in
+                    // another year, though, so the same year on both sides lets the numbers differ.
+                    (digitsOf(normalized) == digitsOf(target) || (resultYear != null && resultYear == info.year)) &&
+                        FuzzySearch.ratio(normalized, target) >= 92 -> 55
                     else -> null
                 }
             }
             .maxOrNull()
             ?: continue
-        var score = nameScore + 15
-        val resultYear = result.year
+        var score = nameScore + if (typeOk) 15 else 0
         val infoYear = info.year
         if (resultYear != null && infoYear != null) {
             val diff = kotlin.math.abs(resultYear - infoYear)
@@ -243,4 +249,5 @@ private val STANDALONE_N = Regex("""\s([2-9])\s*$""")
 private val ROMAN_N = Regex("""\s+(ii|iii|iv)\s*$""")
 private val ROMAN = mapOf("ii" to 2, "iii" to 3, "iv" to 4)
 
-private val TRAILING_YEAR = Regex("""\s*[\(\[]\d{4}[\)\]]\s*$""")
+/** A year in brackets at the end, or before a last label such as " Film". */
+private val TRAILING_YEAR = Regex("""\s*[\(\[](\d{4})[\)\]][^()\[\]]*$""")

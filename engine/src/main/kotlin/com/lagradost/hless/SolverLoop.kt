@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -108,7 +109,7 @@ internal sealed class SolverAnswer {
  */
 internal fun readSolverAnswer(host: String, body: String): SolverAnswer {
     val root = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return SolverAnswer.Unreadable
-    if (root.text("status") != "ok") return SolverAnswer.Refused("message=${root.text("message")}")
+    if (root.text("status") != "ok") return SolverAnswer.Refused("message=${root.text("message") ?: root.text("detail")}")
     val solution = root["solution"] as? JsonObject
     val cookieHeader = (solution?.get("cookies") as? JsonArray)?.let { solutionCookieHeader(host, it) }
         ?: return SolverAnswer.Refused("no cookies in solution")
@@ -139,17 +140,21 @@ class SolverLoop(
     private val handled: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val cooldown = HostCooldown(cooldownMs)
 
-    /** The last solve of one site (and user agent, which a clearance belongs to); no cookies when it failed. */
+    /** The last solve of one site (and user agent, which a clearance belongs to); null when it failed. */
     private class Site {
         val lock = Mutex()
         var solvedAt = 0L
-        var cookies: String? = null
+        var solution: SolveOutcome.Solved? = null
     }
     private val sites = ConcurrentHashMap<String, Site>()
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(timeoutMs + 20_000, TimeUnit.MILLISECONDS)
         .callTimeout(timeoutMs + 25_000, TimeUnit.MILLISECONDS)
+        // Each request starts a browser in the solver, so never send one twice: OkHttp re-sends after a 408
+        // (Byparr's "ran out of time") or a dropped connection. A new connection per call is never stale.
+        .retryOnConnectionFailure(false)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .build()
 
     fun start(scope: CoroutineScope) {
@@ -205,10 +210,10 @@ class SolverLoop(
                     val site = sites.computeIfAbsent("$host|${task.userAgent}") { Site() }
                     site.lock.withLock {
                         if (site.solvedAt < parkedAt) permits.withPermit {
-                            site.cookies = solve(task, host)
+                            site.solution = solve(task, host)
                             site.solvedAt = System.currentTimeMillis()
                         } else {
-                            answer(task, site.cookies ?: GIVE_UP_COOKIE)
+                            answer(task, site.solution?.cookies ?: GIVE_UP_COOKIE, site.solution?.agent)
                         }
                     }
                 }
@@ -219,8 +224,8 @@ class SolverLoop(
         }
     }
 
-    /** The clearance cookies, or null when there are none; the engine has been told either way. */
-    private suspend fun solve(task: SolvePendingDto, host: String): String? {
+    /** The clearance, or null when there is none; the engine has been told either way. */
+    private suspend fun solve(task: SolvePendingDto, host: String): SolveOutcome.Solved? {
         println("hless: solve.started host=$host")
         val body = buildJsonObject {
             put("cmd", "request.get")
@@ -241,7 +246,7 @@ class SolverLoop(
         if (solved is SolveOutcome.Solved) {
             cooldown.solved(host)
             BlockedHosts.unblock(host)
-            return solved.cookies
+            return solved
         } else if (solved == SolveOutcome.Refused || System.currentTimeMillis() - askedAt >= timeoutMs) {
             // No answer within the time limit counts as well: the solver got stuck on this site.
             // The providers of this site are left alone for as long: see BlockedHosts.
@@ -263,9 +268,9 @@ class SolverLoop(
      * takes cookies, retries the request with these, finds the challenge still there, and refuses to park that site again for ten minutes, so the
      * provider fails at once instead of after 90 seconds.
      */
-    private suspend fun answer(task: SolvePendingDto, cookies: String) {
+    private suspend fun answer(task: SolvePendingDto, cookies: String, agent: String? = null) {
         try {
-            client.completeSolve(task.taskId, task.targetUrl, cookies)
+            client.completeSolve(task.taskId, task.targetUrl, cookies, agent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -274,7 +279,7 @@ class SolverLoop(
     }
 
     private sealed interface SolveOutcome {
-        class Solved(val cookies: String) : SolveOutcome
+        class Solved(val cookies: String, val agent: String?) : SolveOutcome
         object Refused : SolveOutcome
         object Unavailable : SolveOutcome
     }
@@ -301,15 +306,14 @@ class SolverLoop(
             is SolverAnswer.Solved -> parsed
         }
         val cookieHeader = answer.cookieHeader
-        val sentAgent = task.userAgent
         val solvedAgent = answer.userAgent
-        if (sentAgent != null && solvedAgent != null && solvedAgent != sentAgent) {
-            println("hless: solve.warn host=$host the solver used another user agent than the engine asked for")
+        if (task.userAgent != null && solvedAgent != null && solvedAgent != task.userAgent) {
+            println("hless: solve.own_browser host=$host the solver presented its own browser; requests to this site present it too")
         }
         return try {
-            client.completeSolve(task.taskId, task.targetUrl, cookieHeader)
+            client.completeSolve(task.taskId, task.targetUrl, cookieHeader, solvedAgent)
             println("hless: solve.completed host=$host")
-            SolveOutcome.Solved(cookieHeader)
+            SolveOutcome.Solved(cookieHeader, solvedAgent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

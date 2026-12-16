@@ -31,6 +31,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** Hless sets [SolveBridge.solverAgent] to null: a challenge is solved as the request's own agent, which the request keeps. */
 class OwnAgentTest {
@@ -73,11 +74,14 @@ class OwnAgentTest {
         Request.Builder().url(site).apply { agent?.let { header("User-Agent", it) } }.build(),
     ).execute().use { it.code }
 
-    /** Waits for [count] parked challenges, gives each a clearance for the agent it asks for, and returns those agents. */
-    private suspend fun solve(count: Int): Set<String?> = withTimeout(10_000) {
+    /**
+     * Waits for [count] parked challenges, gives each a clearance for the agent it asks for, or for the
+     * solver's own browser when it [presents] one (as Byparr does), and returns the agents asked for.
+     */
+    private suspend fun solve(count: Int, presents: String? = null): Set<String?> = withTimeout(10_000) {
         fun parked() = SolveBridge.listPending().filter { it.targetUrl == site }
         while (parked().size < count) delay(20)
-        parked().onEach { SolveBridge.complete(it.taskId, it.targetUrl, "cf_clearance=${it.userAgent}") }.map { it.userAgent }.toSet()
+        parked().onEach { SolveBridge.complete(it.taskId, it.targetUrl, "cf_clearance=${presents ?: it.userAgent}", presents) }.map { it.userAgent }.toSet()
     }
 
     @Test fun `the solve, the retry and later requests use the request's own agent`() = runBlocking<Unit> {
@@ -114,6 +118,37 @@ class OwnAgentTest {
         val later = async(Dispatchers.IO) { client.get(null) }
         assertEquals(setOf<String?>("okhttp/${OkHttp.VERSION}"), solve(1))
         assertEquals(200, later.await())
+    }
+
+    @Test fun `when the solver presents its own browser, the retry and later requests to the site send that one`() = runBlocking<Unit> {
+        val killer = CloudflareKiller()
+        for (interceptor in listOf(SolveInterceptor(), killer)) {
+            SolveBridge.clearCachedCookies()
+            seen.clear()
+            val client = client(interceptor)
+            val first = async(Dispatchers.IO) { client.get("Phone/1") }
+            assertEquals(setOf<String?>("Phone/1"), solve(1, presents = "Firefox/1"))
+            assertEquals(200, first.await())
+            assertEquals(200, client.get("Phone/1"), "the cached clearance still holds")
+            assertEquals(listOf("Phone/1", "Firefox/1", "Firefox/1"), seen.toList(), "challenged, retried, and with the cached clearance")
+        }
+        assertEquals("Firefox/1", killer.getCookieHeaders(site)["User-Agent"], "what an extension passes on to the player")
+    }
+
+    @Test fun `the solver's own browser holds until it presents the asked one again`() = runBlocking<Unit> {
+        val url = "https://own-browser.example/a"
+        fun solved(asked: String, presented: String?) =
+            assertTrue(SolveBridge.complete(SolveBridge.newTask(url, userAgent = asked).taskId, url, "cf_clearance=1", presented))
+        solved(asked = "Phone/1", presented = "Firefox/1")
+        assertEquals("Firefox/1", SolveBridge.agentFor(url))
+        val link = assertNotNull(LinkIntake().link(newExtractorLink("Src", "Name", "https://own-browser.example/v.mp4") { headers = mapOf("User-Agent" to "Phone/1") }))
+        assertEquals("Firefox/1", link.headers["User-Agent"], "a link that gets the clearance gets that browser too")
+        solved(asked = "Firefox/1", presented = "Firefox/1")
+        assertEquals("Firefox/1", SolveBridge.agentFor(url), "asked as that browser, as requests to the site now are")
+        solved(asked = "Phone/1", presented = "Phone/1")
+        assertNull(SolveBridge.agentFor(url), "it presents the asked browser again")
+        solved(asked = "Phone/1", presented = "Firefox/1\r\nX-Other: 1")
+        assertNull(SolveBridge.agentFor(url), "a name no request could send counts as none")
     }
 
     @Test fun `a stream on a cleared site keeps its own agent`() = runBlocking<Unit> {

@@ -77,7 +77,7 @@ private class FakeClient(
 
     override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
 
-    override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {}
+    override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
 }
 
 private val providerA = ProviderInfoDto(name = "A", providerId = "a", mainUrl = "https://a", language = "en", tvTypes = listOf("Movie"), hasMainPage = true)

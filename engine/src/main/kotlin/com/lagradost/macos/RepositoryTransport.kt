@@ -146,7 +146,7 @@ internal class RepositoryTransport(
                 // The clearance holds only for the browser that earned it.
                 if (cookie != null) {
                     header("Cookie", cookie)
-                    SolveBridge.solverAgent?.let { header("User-Agent", it) }
+                    SolveBridge.agentFor(url.toString())?.let { header("User-Agent", it) }
                 }
             }.build()
         val call = client.newCall(request)

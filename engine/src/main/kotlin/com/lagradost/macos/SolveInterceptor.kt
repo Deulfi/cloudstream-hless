@@ -36,7 +36,7 @@ class SolveInterceptor : Interceptor {
             ?.let { cached ->
                 request.newBuilder()
                     .header("Cookie", mergeCookies(request.header("Cookie"), cached, overlayWins = false))
-                    .apply { SolveBridge.solverAgent?.let { header("User-Agent", it) } }
+                    .apply { SolveBridge.agentFor(request.url.toString())?.let { header("User-Agent", it) } }
                     .build()
             }
             ?: request
@@ -94,7 +94,7 @@ class SolveInterceptor : Interceptor {
                     // Same request, same origin: the provider's session cookies
                     // stay; only the cookies the solver returned are replaced.
                     .header("Cookie", mergeCookies(prepared.header("Cookie"), cookieHeader, overlayWins = true))
-                    .apply { SolveBridge.solverAgent?.let { header("User-Agent", it) } }
+                    .apply { SolveBridge.agentFor(target)?.let { header("User-Agent", it) } }
                     .header(RETRY_HEADER, "1")
                     .build(),
             )

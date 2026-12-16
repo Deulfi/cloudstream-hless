@@ -452,7 +452,7 @@ internal fun Route.mediaRoutes() {
     post("/solve-callback") {
         Metrics.recordRequest("solve-callback")
         val request = call.receive<SolveCallbackRequestDto>()
-        val completed = SolveBridge.complete(request.taskId, request.targetUrl, request.cookies)
+        val completed = SolveBridge.complete(request.taskId, request.targetUrl, request.cookies, request.userAgent)
         if (completed) {
             call.respond(mapOf("status" to "ok"))
         } else {

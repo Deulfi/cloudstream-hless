@@ -116,7 +116,7 @@ internal class LinkIntake {
         internal fun withSessionHeaders(url: String, headers: Map<String, String>): Map<String, String> {
             val result = LinkedHashMap(headers)
             fun has(name: String) = headers.keys.any { it.equals(name, ignoreCase = true) }
-            val solverAgent = SolveBridge.solverAgent
+            val solverAgent = SolveBridge.agentFor(url)
             val addsClearance = solverAgent != null && !has("Cookie") &&
                 SolveBridge.cookieHeaderFor(url)?.takeIf(SolveBridge::validCookieHeader) != null
             if (!has("Cookie")) sessionCookies(url)?.let { result["Cookie"] = it }

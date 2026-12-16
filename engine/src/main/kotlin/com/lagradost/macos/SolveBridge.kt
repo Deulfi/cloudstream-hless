@@ -63,6 +63,13 @@ object SolveBridge {
     // request keeps it. Our solver can present any agent; the app's WebKit only its own.
     @Volatile var solverAgent: String? = SOLVER_USER_AGENT
 
+    // hless: sites whose solver presented its own browser instead of the one asked for (Byparr always
+    // does). Their clearance belongs to that browser, so a request that carries it presents that one.
+    private val siteAgents = ConcurrentHashMap<String, String>()
+
+    /** The browser a request carrying [url]'s clearance presents: the one its solver presented, else [solverAgent]. */
+    fun agentFor(url: String): String? = origin(url)?.let { siteAgents[it] } ?: solverAgent
+
     private val pending = ConcurrentHashMap<String, PendingTask>()
 
     /** Solves in progress in this process, by origin: requests to one site share one. */
@@ -157,13 +164,15 @@ object SolveBridge {
     }
 
     /** A callback can only solve its original target, never populate another origin. */
-    fun complete(taskId: String, targetUrl: String?, cookies: String): Boolean = synchronized(pending) {
+    fun complete(taskId: String, targetUrl: String?, cookies: String, userAgent: String? = null): Boolean = synchronized(pending) {
         if (!validCookieHeader(cookies)) return false
         val task = pending[taskId] ?: return false
         if (targetUrl != null && targetUrl != task.targetUrl) return false
         if (task.ageMs > SOLVE_TIMEOUT_MS) { cancel(task); return false }
         val origin = origin(task.targetUrl) ?: return false
         if (task.deferred.isCompleted) return false
+        // hless: before the waiting request resumes too, which sends the clearance with that browser.
+        noteAgent(origin, task.userAgent, userAgent)
         // Cached before the waiting request resumes, so a request challenged
         // just after finds it ([solveOnce]).
         if (task.shared) cache(origin, cookies)
@@ -198,6 +207,14 @@ object SolveBridge {
         }
     } finally {
         cancel(task)
+    }
+
+    /** hless: [presented] is the browser the solver presented; one it does not name, or no request could send, is [asked]. */
+    private fun noteAgent(origin: String, asked: String?, presented: String?) {
+        val agent = presented?.takeIf { it.length <= 512 && it.all { c -> c.code in 32..126 } } ?: asked
+        if (agent != null && agent != asked) siteAgents[origin] = agent
+        // A request sends the asked one by itself; one asked as the site's browser keeps it.
+        else if (agent != siteAgents[origin]) siteAgents.remove(origin)
     }
 
     fun cancel(task: PendingTask) {
@@ -262,6 +279,7 @@ object SolveBridge {
         }
         rejected.clear()
         failedUntil.clear()
+        siteAgents.clear()
         synchronized(pending) {
             pending.values.forEach { it.deferred.cancel() }
             pending.clear()

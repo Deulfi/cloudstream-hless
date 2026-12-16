@@ -82,7 +82,7 @@ class BootstrapTest {
 
         override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
 
-        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String) {}
+        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
 
         var autoUpdateFails = false
         override suspend fun setAutoUpdate(enabled: Boolean) {
