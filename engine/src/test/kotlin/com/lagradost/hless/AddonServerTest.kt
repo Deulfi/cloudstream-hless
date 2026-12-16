@@ -655,4 +655,10 @@ class AddonServerTest {
             assertEquals(HttpStatusCode.TooManyRequests, client.get("/catalog/other/x.json").status)
         }
     }
+
+    @Test
+    fun `another name gets its own addon id`() {
+        assertEquals("community.cloudstream.hless", addonId("Hless"))
+        assertEquals("community.cloudstream.hless.hlessdev", addonId("Hless - dev"))
+    }
 }

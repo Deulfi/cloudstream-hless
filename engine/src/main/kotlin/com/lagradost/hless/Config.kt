@@ -9,6 +9,8 @@ class ConfigValues(env: Map<String, String>) {
     val enginePort: Int = intVar(env, "HLESS_ENGINE_PORT", 17171)
     val secret: String? = strVar(env, "HLESS_SECRET")
     val publicUrl: String? = strVar(env, "HLESS_PUBLIC_URL")?.let(::stripTrailingSlash)
+    /** The name Stremio shows, e.g. "Hless - dev" for a second install. */
+    val addonName: String = strVar(env, "HLESS_NAME") ?: "Hless"
     val repos: List<String> = listVar(env, "HLESS_REPOS", emptyList()).map(::stripTrailingSlash)
     val plugins: List<String> = listVar(env, "HLESS_PLUGINS", listOf("*"))
     val deadlineMs: Long = longVar(env, "HLESS_DEADLINE_MS", 15_000)

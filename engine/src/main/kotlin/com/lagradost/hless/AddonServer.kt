@@ -61,7 +61,7 @@ class ServerInfo(
     val waitS: Long = 15,
 )
 
-const val ADDON_VERSION: String = "0.4.8"
+const val ADDON_VERSION: String = "0.4.9"
 
 /**
  * The Stremio addon: manifest, stream/catalog/meta endpoints, the
@@ -446,10 +446,16 @@ private fun videos(hless: HlessId, details: DetailsDto): List<JsonObject> =
             }
         }
 
+/** Stremio keeps one addon per id: another name gets its own, so both installs can be added. */
+internal fun addonId(name: String): String {
+    val slug = name.lowercase().filter { it.isLetterOrDigit() }
+    return if (slug == "hless" || slug.isEmpty()) "community.cloudstream.hless" else "community.cloudstream.hless.$slug"
+}
+
 private fun manifest(providers: List<ProviderInfoDto>, logo: String): JsonObject = buildJsonObject {
-    put("id", "community.cloudstream.hless")
+    put("id", addonId(Config.addonName))
     put("version", ADDON_VERSION)
-    put("name", "Hless")
+    put("name", Config.addonName)
     put("logo", logo)
     put("description", "Streams resolved by CloudStream extensions on your own server.")
     put("resources", JsonArray(listOf(JsonPrimitive("stream"), JsonPrimitive("catalog"), JsonPrimitive("meta"))))
