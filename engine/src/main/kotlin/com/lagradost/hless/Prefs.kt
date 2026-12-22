@@ -1,17 +1,15 @@
 package com.lagradost.hless
 
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Base64
 
 /**
- * A person's preferences (6a), carried in the addon URL as
- * `c~<base64url(json)>`. Every field is optional: missing means "the
- * server's default". The TMDB key is a server setting and never goes in here. A person's own
- * MediaFlow address and password ([mfUrl], [mfPw]) do, because the link is the person's
- * own: anyone who has the link can use that proxy.
+ * A person's preferences, carried in the addon URL as `c~<base64url(json)>`.
+ * Every field is optional: missing means "the server's default". Anyone who has
+ * the link has what is in it, which includes the person's own MediaFlow address
+ * and password ([mfUrl], [mfPw]); the server's secrets never go in here.
  */
 @Serializable
 data class Prefs(
@@ -45,10 +43,9 @@ data class Prefs(
     val wait: Int? = null,
 )
 
-private val prefsJson = Json { ignoreUnknownKeys = true; isLenient = false; encodeDefaults = false; explicitNulls = false }
+private val prefsJson = Json { ignoreUnknownKeys = true }
 
-private const val MAX_SEGMENT_CHARS = 8_000   // about 6 KiB once decoded
-private const val MAX_BYTES = 6_144
+private const val MAX_SEGMENT_CHARS = 8_000 // 6,000 bytes once decoded
 private const val MAX_LIST = 60
 private const val MAX_PROVIDER_LIST = 200
 private const val MAX_NAME = 40
@@ -63,15 +60,11 @@ private const val MAX_WAIT_S = 25
 fun decodePrefs(segment: String?): Prefs? {
     if (segment.isNullOrEmpty() || segment.length > MAX_SEGMENT_CHARS) return null
     return try {
-        val bytes = Base64.getUrlDecoder().decode(segment)
-        if (bytes.size > MAX_BYTES) null else prefsJson.decodeFromString(Prefs.serializer(), String(bytes, Charsets.UTF_8))
+        prefsJson.decodeFromString<Prefs>(Base64.getUrlDecoder().decode(segment).decodeToString())
     } catch (e: Exception) {
         null
     }
 }
-
-fun encodePrefs(prefs: Prefs): String =
-    Base64.getUrlEncoder().withoutPadding().encodeToString(prefsJson.encodeToString(Prefs.serializer(), prefs).toByteArray())
 
 private fun names(list: List<String>?, max: Int = MAX_LIST): List<String>? =
     list?.map { it.trim().take(MAX_NAME) }?.filter { it.isNotEmpty() }?.take(max)
@@ -80,8 +73,7 @@ private fun names(list: List<String>?, max: Int = MAX_LIST): List<String>? =
 fun Prefs?.resolve(defaults: Settings): Settings {
     if (this == null) return defaults
     val rank = defaults.rank
-    val chosenLangs = langs?.mapNotNull { languageCode(it) }?.distinct()?.take(20)
-        ?.takeIf { it.isNotEmpty() } ?: rank.langs
+    val chosenLangs = langs.orEmpty().mapNotNull(::languageCode).distinct().take(20).ifEmpty { rank.langs }
     val min = minH?.coerceIn(0, 4_320) ?: rank.minQuality
     var max = maxH?.coerceIn(0, 4_320) ?: rank.maxQuality
     if (min > 0 && max in 1 until min) max = 0
@@ -90,10 +82,10 @@ fun Prefs?.resolve(defaults: Settings): Settings {
         minQuality = min,
         maxQuality = max,
         // The server's own deny list stays; a person can only add to it.
-        providersDeny = (rank.providersDeny + (names(off, MAX_PROVIDER_LIST) ?: emptyList())).distinct(),
+        providersDeny = (rank.providersDeny + names(off, MAX_PROVIDER_LIST).orEmpty()).distinct(),
         providersAllow = narrow(rank.providersAllow, names(only, MAX_PROVIDER_LIST)),
         providersFirst = names(first) ?: rank.providersFirst,
-        sort = SortMode.parse(sort) ?: rank.sort,
+        sort = enumNamed<SortMode>(sort) ?: rank.sort,
         maxPerProvider = perProv?.coerceIn(1, 20) ?: rank.maxPerProvider,
         maxStreams = total?.coerceIn(1, 100) ?: rank.maxStreams,
         order = names(order, 100) ?: rank.order,
@@ -103,10 +95,10 @@ fun Prefs?.resolve(defaults: Settings): Settings {
     return defaults.copy(
         rank = resolvedRank,
         display = defaults.display.copy(
-            flags = FlagMode.parse(flags) ?: defaults.display.flags,
+            flags = enumNamed<FlagMode>(flags) ?: defaults.display.flags,
             icons = icons ?: defaults.display.icons,
         ),
-        variants = Variants.parse(variants) ?: defaults.variants,
+        variants = enumNamed<Variants>(variants) ?: defaults.variants,
         proxy = proxy ?: defaults.proxy,
         ownProxy = ownProxy(mfUrl, mfPw),
         hint = hint ?: defaults.hint,

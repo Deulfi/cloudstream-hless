@@ -1,49 +1,33 @@
 package com.lagradost.hless
 
 /**
- * A Stremio id: `tt123` for movies, `tt123:1:2` for episodes,
- * `kitsu:123` / `kitsu:123:5` for Kitsu entries (3d).
+ * A film, or one episode of a series. [title] is an IMDb id (`tt123`) or a Kitsu one
+ * (`kitsu:123`); Kitsu has an entry per season, so its episodes come without [season].
  */
-data class StremioId(
-    val imdb: String?,
-    val kitsu: String?,
-    val season: Int?,
-    val episode: Int?,
-)
-
-/**
- * Splits a Stremio id. Returns null when the type and the id shape disagree:
- * a movie id with no colon, a series id with two colon-separated integers.
- * The imdb part must be `tt` plus digits; the kitsu part `kitsu:` plus digits.
- * `anime` is a Kitsu type: an id with an episode is a series, without one a
- * movie.
- */
-fun parseStremioId(type: String, id: String): StremioId? {
-    val kitsu = KITSU_ID.matchEntire(id)
-    val kitsuEp = KITSU_EPISODE.matchEntire(id)
-    when (type) {
-        "movie" -> {
-            if (IMDB_ID.matches(id)) return StremioId(id, null, null, null)
-            if (kitsu != null) return StremioId(null, kitsu.groupValues[1], null, null)
-        }
-        "series" -> {
-            val parts = id.split(":")
-            if (parts.size == 3 && IMDB_ID.matches(parts[0])) {
-                val season = parts[1].toIntOrNull()
-                val episode = parts[2].toIntOrNull()
-                if (season != null && episode != null) return StremioId(parts[0], null, season, episode)
-            }
-            if (kitsuEp != null) return kitsuEp.groupValues[2].toIntOrNull()?.let { StremioId(null, kitsuEp.groupValues[1], null, it) }
-            if (kitsu != null) return StremioId(null, kitsu.groupValues[1], null, null)
-        }
-        "anime" -> {
-            if (kitsuEp != null) return kitsuEp.groupValues[2].toIntOrNull()?.let { StremioId(null, kitsuEp.groupValues[1], null, it) }
-            if (kitsu != null) return StremioId(null, kitsu.groupValues[1], null, null)
-        }
-    }
-    return null
+data class StremioId(val title: String, val season: Int? = null, val episode: Int? = null) {
+    val isKitsu: Boolean get() = title.startsWith("kitsu:")
 }
 
-private val IMDB_ID = Regex("""tt\d+""")
-private val KITSU_ID = Regex("""kitsu:(\d+)""")
-private val KITSU_EPISODE = Regex("""kitsu:(\d+):(\d+)""")
+/**
+ * Null when the id is malformed or does not fit the type. A Kitsu id of any type but movie may
+ * have an episode; without one it is a film.
+ */
+fun parseStremioId(type: String, id: String): StremioId? {
+    if (type == "movie" && IMDB_MOVIE.matches(id)) return StremioId(id)
+    if (type == "series") {
+        IMDB_EPISODE.matchEntire(id)?.destructured?.let { (title, season, episode) ->
+            return StremioId(title, season.toIntOrNull() ?: return null, episode.toIntOrNull() ?: return null)
+        }
+    }
+    if (type !in setOf("movie", "series", "anime")) return null
+    val (title, episode) = KITSU.matchEntire(id)?.destructured ?: return null
+    return when {
+        episode.isEmpty() -> StremioId(title)
+        type == "movie" -> null
+        else -> StremioId(title, episode = episode.toIntOrNull() ?: return null)
+    }
+}
+
+private val IMDB_MOVIE = Regex("""tt\d+""")
+private val IMDB_EPISODE = Regex("""(tt\d+):(\d+):(\d+)""")
+private val KITSU = Regex("""(kitsu:\d+)(?::(\d+))?""")

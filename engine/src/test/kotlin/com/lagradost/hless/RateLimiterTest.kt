@@ -26,12 +26,12 @@ class RateLimiterTest {
     }
 
     @Test
-    fun `the table does not grow without bound`() {
-        var now = 0L
-        val limiter = RateLimiter(1, clock = { now }, maxClients = 10)
-        repeat(100) { assertTrue(limiter.allow("c$it")) }
-        now += 60_000
-        assertTrue(limiter.allow("c1"))
+    fun `a flood of addresses empties the table instead of growing it`() {
+        val limiter = RateLimiter(1, clock = { 0L }, maxClients = 10)
+        assertTrue(limiter.allow("a"))
+        assertFalse(limiter.allow("a"))
+        repeat(10) { limiter.allow("c$it") }
+        assertTrue(limiter.allow("a"))   // its count went with the table
     }
 
     @Test
@@ -56,7 +56,7 @@ class RateLimiterTest {
     }
 
     @Test
-    fun `private trusts every non-public peer, as before`() {
+    fun `private trusts every non-public peer`() {
         val any = TrustedProxies.parse(listOf("private"))
         assertEquals("203.0.113.9", clientAddress("10.1.2.3", "203.0.113.9", any))
         assertEquals("198.51.100.7", clientAddress("198.51.100.7", "203.0.113.9", any))

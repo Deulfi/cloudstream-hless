@@ -177,11 +177,8 @@
     return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
   function b64urlDecode(seg) {
-    var s = seg.replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    var raw = atob(s), bytes = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return JSON.parse(new TextDecoder().decode(bytes));
+    var raw = atob(seg.replace(/-/g, '+').replace(/_/g, '/'));
+    return new TextDecoder().decode(Uint8Array.from(raw, function (c) { return c.charCodeAt(0); }));
   }
   function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
   function text(tag, value, cls) {
@@ -197,10 +194,26 @@
     b.addEventListener('click', onclick);
     return b;
   }
-  function move(list, i, d) {
-    var j = i + d;
+  function checkbox(label, on, onchange) {
+    var box = document.createElement('input');
+    box.type = 'checkbox'; box.checked = on; box.title = label;
+    box.setAttribute('aria-label', label);
+    box.addEventListener('change', function () { onchange(box.checked); });
+    return box;
+  }
+  function option(select, value, label) {
+    var o = text('option', label);
+    o.value = value;
+    select.appendChild(o);
+  }
+  function move(list, i, j) {
     if (j < 0 || j >= list.length) return;
     var t = list[i]; list[i] = list[j]; list[j] = t;
+  }
+  function setListed(list, item, listed) {
+    var i = list.indexOf(item);
+    if (listed && i < 0) list.push(item);
+    if (!listed && i >= 0) list.splice(i, 1);
   }
 
   // The link holds either the providers that are off, or (when most are off) the ones that stay on.
@@ -214,7 +227,7 @@
 
   function initState() {
     var d = server.defaults, saved = {};
-    if (m && m[2]) { try { saved = b64urlDecode(m[2]) || {}; } catch (e) { saved = {}; } }
+    if (m && m[2]) { try { saved = JSON.parse(b64urlDecode(m[2])) || {}; } catch (e) { saved = {}; } }
     function pick(k) { return saved[k] !== undefined ? saved[k] : d[k]; }
     var names = providers.map(function (p) { return p.name; });
     var savedOrder = (pick('order') || []).filter(function (n) { return names.indexOf(n) >= 0; });
@@ -235,19 +248,9 @@
   }
 
   function fillHeights(select, value) {
-    select.textContent = '';
-    HEIGHTS.forEach(function (h) {
-      var o = document.createElement('option');
-      o.value = String(h);
-      o.textContent = h === 0 ? 'Any' : h + 'p';
-      select.appendChild(o);
-    });
-    if (HEIGHTS.indexOf(value) < 0) {
-      var extra = document.createElement('option');
-      extra.value = String(value); extra.textContent = value + 'p';
-      select.appendChild(extra);
-    }
-    select.value = String(value);
+    HEIGHTS.forEach(function (h) { option(select, h, h === 0 ? 'Any' : h + 'p'); });
+    if (HEIGHTS.indexOf(value) < 0) option(select, value, value + 'p');
+    select.value = value;
   }
 
   function renderLangs() {
@@ -255,84 +258,58 @@
     st.langs.forEach(function (code, i) {
       var li = document.createElement('li');
       li.appendChild(text('span', code.toUpperCase(), 'name'));
-      li.appendChild(button('▲', 'Move up', function () { move(st.langs, i, -1); changed(); renderLangs(); }));
-      li.appendChild(button('▼', 'Move down', function () { move(st.langs, i, 1); changed(); renderLangs(); }));
+      li.appendChild(button('▲', 'Move up', function () { move(st.langs, i, i - 1); changed(); renderLangs(); }));
+      li.appendChild(button('▼', 'Move down', function () { move(st.langs, i, i + 1); changed(); renderLangs(); }));
       li.appendChild(button('✕', 'Remove', function () { st.langs.splice(i, 1); changed(); renderLangs(); }));
       ul.appendChild(li);
     });
   }
 
   function byName(name) {
-    for (var i = 0; i < providers.length; i++) if (providers[i].name === name) return providers[i];
-    return null;
+    return providers.find(function (p) { return p.name === name; });
   }
-
-  function typeGroups(p) {
-    var g = [];
-    (p.types || []).forEach(function (t) {
-      if (t === 'Movie' || t === 'AnimeMovie' || t === 'Documentary') { if (g.indexOf('movie') < 0) g.push('movie'); }
-      else if (t === 'Live') { if (g.indexOf('live') < 0) g.push('live'); }
-      else if (g.indexOf('series') < 0) g.push('series');
-    });
-    return g;
+  function typeGroup(type) {
+    if (type === 'Movie' || type === 'AnimeMovie' || type === 'Documentary') return 'movie';
+    return type === 'Live' ? 'live' : 'series';
   }
-  function visible(p) {
-    if (!p) return false;
-    if (pf.text && p.name.toLowerCase().indexOf(pf.text) < 0) return false;
-    if (pf.lang && p.language !== pf.lang) return false;
-    if (pf.type && typeGroups(p).indexOf(pf.type) < 0) return false;
-    return true;
+  /** Whether the filters above the list let this provider through. */
+  function visible(name) {
+    var p = byName(name);
+    return name.toLowerCase().indexOf(pf.text) >= 0 && (!pf.lang || p.language === pf.lang) &&
+      (!pf.type || p.types.some(function (t) { return typeGroup(t) === pf.type; }));
   }
   function moveVisible(i, d) {
     var j = i + d;
-    while (j >= 0 && j < st.order.length && !visible(byName(st.order[j]))) j += d;
-    if (j >= 0 && j < st.order.length) { var t = st.order[i]; st.order[i] = st.order[j]; st.order[j] = t; }
-  }
-  function shownNames() {
-    return st.order.filter(function (n) { return visible(byName(n)); });
+    while (j >= 0 && j < st.order.length && !visible(st.order[j])) j += d;
+    move(st.order, i, j);
   }
   function setShown(on) {
-    shownNames().forEach(function (n) {
-      var k = st.off.indexOf(n);
-      if (on && k >= 0) st.off.splice(k, 1);
-      if (!on && k < 0) st.off.push(n);
-    });
+    st.order.filter(visible).forEach(function (n) { setListed(st.off, n, !on); });
     changed(); renderProviders();
   }
   function fillLangFilter() {
-    var counts = {};
+    var counts = {}, select = $('pf-lang');
     providers.forEach(function (p) { counts[p.language] = (counts[p.language] || 0) + 1; });
-    var sel = $('pf-lang'); sel.textContent = '';
-    var all = document.createElement('option'); all.value = ''; all.textContent = 'All languages'; sel.appendChild(all);
+    option(select, '', 'All languages');
     Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; }).forEach(function (l) {
-      var o = document.createElement('option'); o.value = l; o.textContent = (l || '?') + ' (' + counts[l] + ')'; sel.appendChild(o);
+      option(select, l, (l || '?') + ' (' + counts[l] + ')');
     });
   }
 
   function renderProviders() {
     var ul = $('providers'); ul.textContent = '';
-    var shown = 0, enabled = 0;
-    providers.forEach(function (p) { if (st.off.indexOf(p.name) < 0) enabled++; });
+    var enabled = providers.filter(function (p) { return st.off.indexOf(p.name) < 0; }).length;
     st.order.forEach(function (name, i) {
-      var p = byName(name);
-      if (!visible(p)) return;
-      shown++;
-      var li = document.createElement('li');
-      var on = st.off.indexOf(name) < 0;
-      var dormant = p.usefulness === 'dormant';
+      if (!visible(name)) return;
+      var p = byName(name), li = document.createElement('li');
+      var on = st.off.indexOf(name) < 0, dormant = p.usefulness === 'dormant', pinned = st.pinned.indexOf(name) >= 0;
       li.className = (on ? '' : 'off ') + (dormant ? 'dormant' : '');
-      var box = document.createElement('input');
-      box.type = 'checkbox'; box.checked = on; box.title = 'Ask this provider';
-      box.setAttribute('aria-label', 'Ask ' + name);
-      box.addEventListener('change', function () {
-        var k = st.off.indexOf(name);
-        if (box.checked && k >= 0) st.off.splice(k, 1);
-        if (!box.checked && k < 0) st.off.push(name);
+      li.appendChild(checkbox('Ask ' + name, on, function (ask) {
+        setListed(st.off, name, !ask);
         changed(); renderProviders();
-      });
-      li.appendChild(box);
+      }));
       var label = text('span', name, 'name');
-      var meta = [p.language, (p.types || []).join(', ')].filter(Boolean).join(' · ');
+      var meta = [p.language, p.types.join(', ')].filter(Boolean).join(' · ');
       if (meta) label.appendChild(text('span', '  ' + meta, 'tag'));
       li.appendChild(label);
       if (p.tries > 0) {
@@ -342,21 +319,21 @@
       }
       li.appendChild(button('▲', 'Move up', function () { moveVisible(i, -1); changed(); renderProviders(); }));
       li.appendChild(button('▼', 'Move down', function () { moveVisible(i, 1); changed(); renderProviders(); }));
-      var pinned = st.pinned.indexOf(name) >= 0;
       li.appendChild(button(pinned ? '★' : '☆', pinned ? 'Unpin' : 'List its streams first', function () {
-        var k = st.pinned.indexOf(name);
-        if (k >= 0) st.pinned.splice(k, 1); else st.pinned.push(name);
+        setListed(st.pinned, name, !pinned);
         changed(); renderProviders();
       }));
       ul.appendChild(li);
     });
-    $('pf-count').textContent = shown + ' of ' + providers.length + ' shown · ' + enabled + ' on';
+    $('pf-count').textContent = ul.children.length + ' of ' + providers.length + ' shown · ' + enabled + ' on';
   }
 
   function renderHosters() {
     var ul = $('hosters'); ul.textContent = '';
-    var names = hosters.map(function (h) { return h.name; });
-    st.hostOff.forEach(function (n) { if (names.indexOf(n) < 0) { names.push(n); hosters.push({ name: n, seen: 0 }); } });
+    // One that the link switches off is listed even if this server has not seen it.
+    st.hostOff.forEach(function (n) {
+      if (!hosters.some(function (h) { return h.name === n; })) hosters.push({ name: n });
+    });
     $('hosters-box').querySelector('summary').textContent = 'Hosters (' + hosters.length + ')' +
       (st.hostOff.length ? ' · ' + st.hostOff.length + ' off' : '');
     if (!hosters.length) {
@@ -369,16 +346,10 @@
       var li = document.createElement('li');
       var on = st.hostOff.indexOf(h.name) < 0;
       if (!on) li.className = 'off';
-      var box = document.createElement('input');
-      box.type = 'checkbox'; box.checked = on;
-      box.setAttribute('aria-label', 'Show streams from ' + h.name);
-      box.addEventListener('change', function () {
-        var k = st.hostOff.indexOf(h.name);
-        if (box.checked && k >= 0) st.hostOff.splice(k, 1);
-        if (!box.checked && k < 0) st.hostOff.push(h.name);
+      li.appendChild(checkbox('Show streams from ' + h.name, on, function (show) {
+        setListed(st.hostOff, h.name, !show);
         changed(); renderHosters();
-      });
-      li.appendChild(box);
+      }));
       li.appendChild(text('span', h.name, 'name'));
       if (h.seen) li.appendChild(text('span', 'seen ' + h.seen + '×', 'tag'));
       ul.appendChild(li);
@@ -405,11 +376,9 @@
     if (!same(st.hostOff, d.hostOff)) out.hostOff = st.hostOff;
     ['sort', 'perProv', 'total', 'variants', 'flags', 'icons'].forEach(function (k) { if (st[k] !== d[k]) out[k] = st[k]; });
     if (st.wait !== null && st.wait !== d.wait) out.wait = st.wait;
+    if (st.mfMode === 'own' && st.mfUrl.trim() && st.mfPw) { out.mfUrl = st.mfUrl.trim(); out.mfPw = st.mfPw; }
     if (st.mfMode === 'none') { if (server.mediaflow) out.proxy = false; }
-    else if (st.mfMode === 'own') {
-      if (st.mfUrl.trim() && st.mfPw) { out.mfUrl = st.mfUrl.trim(); out.mfPw = st.mfPw; }
-      if (d.proxy === false) out.proxy = true;
-    } else if (d.proxy === false) out.proxy = true;
+    else if (d.proxy === false) out.proxy = true;
     return out;
   }
 
@@ -442,22 +411,17 @@
       $(k).checked = !!st[k];
       $(k).addEventListener('change', function () { st[k] = this.checked; changed(); });
     });
-    // Quick and thorough only where they differ from the server's wait in the right direction.
     var wait = $('wait'), normal = server.defaults.wait;
-    [[6, 'Quick (6 s)'], [null, 'Normal (' + normal + ' s)'], [25, 'Thorough (25 s)']].forEach(function (w) {
-      if (w[0] === 6 && !(6 < normal)) return;
-      if (w[0] === 25 && !(25 > normal)) return;
-      var o = document.createElement('option'); o.value = w[0] === null ? '' : String(w[0]); o.textContent = w[1]; wait.appendChild(o);
-    });
-    if (st.wait !== null && !wait.querySelector('option[value="' + st.wait + '"]')) {
-      var own = document.createElement('option'); own.value = String(st.wait); own.textContent = st.wait + ' s'; wait.appendChild(own);
-    }
-    wait.value = st.wait === null ? '' : String(st.wait);
+    if (normal > 6) option(wait, 6, 'Quick (6 s)');
+    option(wait, '', 'Normal (' + normal + ' s)');
+    if (normal < 25) option(wait, 25, 'Thorough (25 s)');
+    if (st.wait !== null && !wait.querySelector('option[value="' + st.wait + '"]')) option(wait, st.wait, st.wait + ' s');
+    wait.value = st.wait === null ? '' : st.wait;
     wait.addEventListener('change', function () { st.wait = this.value === '' ? null : parseInt(this.value, 10); changed(); });
     var mode = $('mfMode');
-    if (server.mediaflow) { var o1 = document.createElement('option'); o1.value = 'server'; o1.textContent = "The server's MediaFlow"; mode.appendChild(o1); }
-    var o2 = document.createElement('option'); o2.value = 'own'; o2.textContent = 'My own MediaFlow'; mode.appendChild(o2);
-    var o3 = document.createElement('option'); o3.value = 'none'; o3.textContent = 'No proxy'; mode.appendChild(o3);
+    if (server.mediaflow) option(mode, 'server', "The server's MediaFlow");
+    option(mode, 'own', 'My own MediaFlow');
+    option(mode, 'none', 'No proxy');
     mode.value = st.mfMode;
     function showOwn() { $('mf-own').hidden = st.mfMode !== 'own'; }
     showOwn();
@@ -477,8 +441,9 @@
     $('copy').addEventListener('click', function () {
       var input = $('url'); input.select();
       var done = function () { $('copy').textContent = 'Copied'; setTimeout(function () { $('copy').textContent = 'Copy'; }, 1500); };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(input.value).then(done, function () { document.execCommand('copy'); done(); });
-      else { document.execCommand('copy'); done(); }
+      var copySelected = function () { document.execCommand('copy'); done(); };
+      // navigator.clipboard exists only over https.
+      if (navigator.clipboard) navigator.clipboard.writeText(input.value).then(done, copySelected); else copySelected();
     });
   }
 

@@ -25,13 +25,13 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** What one stream request produced; [complete] is false when slow providers were not waited for (5c). */
+/** What one stream request produced; [complete] is false when slow providers were not waited for. */
 class StreamResult(
     val streams: List<StremioStream>,
     val complete: Boolean,
@@ -43,7 +43,7 @@ class StreamResult(
     val hiddenHoster: Int = 0,
 )
 
-/** Resolves streams for one Stremio id with one request's settings; implemented by 2e. */
+/** Resolves streams for one Stremio id with one request's settings. */
 interface StreamService {
     suspend fun streams(type: String, id: String, settings: Settings): StreamResult
 }
@@ -64,12 +64,9 @@ class ServerInfo(
 const val ADDON_VERSION: String = "0.4.10"
 
 /**
- * The Stremio addon: manifest, stream/catalog/meta endpoints, the
- * configuration page (6a), CORS, optional secret prefix. [secret] is exactly
- * as configured; a blank one behaves like no secret. [client] serves the
- * dynamic manifest and the catalog/meta routes (3b). [defaults] are the
- * server's settings; a `c~<prefs>` path segment lays a person's preferences
- * over them for that request.
+ * The Stremio addon: manifest, stream/catalog/meta endpoints and the configuration
+ * page, all under `/<secret>` when there is one. [defaults] are the server's settings;
+ * a `c~<prefs>` path segment lays a person's preferences over them for that request.
  */
 fun Application.addonModule(
     service: StreamService,
@@ -77,7 +74,6 @@ fun Application.addonModule(
     secret: String?,
     defaults: Settings = Settings(),
     server: ServerInfo = ServerInfo(),
-    healthy: suspend () -> Boolean = { true },
     stats: ProviderStats = ProviderStats(),
     /** Stream requests per minute per client address (catalog and meta: ten times that); 0 = no limit. */
     rateLimit: Int = 0,
@@ -96,29 +92,29 @@ fun Application.addonModule(
     val streamLimit = RateLimiter(rateLimit)
     // Opening the board asks every catalog at once, so browsing gets more room.
     val browseLimit = RateLimiter(rateLimit * 10)
-    val prefix = secret?.trim()?.takeIf { it.isNotEmpty() }?.let { "/$it" }.orEmpty()
+    val prefix = secret?.let { "/$it" }.orEmpty()
     routing {
         // Stremio sends a bare OPTIONS probe before each GET; answer 204 to all.
         options("/{path...}") { call.respond(HttpStatusCode.NoContent) }
-        // 200 only while the engine behind the addon answers, so a supervisor can restart a dead one.
         // The bare secret address (no trailing slash) opens the configuration page too.
         if (prefix.isNotEmpty()) get(prefix) { call.respondRedirect("$prefix/configure") }
         // The icon is public and outside the secret prefix: Stremio asks for it without the prefix.
         get("/logo.png") {
-            call.response.headers.append(HttpHeaders.CacheControl, "public, max-age=86400")
+            call.cacheControl("public, max-age=86400")
             call.respondBytes(Logo.png, ContentType.Image.PNG)
         }
+        // 200 only while the engine behind the addon answers, so a supervisor can restart a dead one.
         get("/healthz") {
-            if (healthy()) call.respondText("ok") else call.respondText("engine not ready", status = HttpStatusCode.ServiceUnavailable)
+            if (client.isReady()) call.respondText("ok")
+            else call.respondText("engine not ready", status = HttpStatusCode.ServiceUnavailable)
         }
         val mount: Route.() -> Unit = {
             // Opening the addon's address without a path shows the configuration page.
-            get("/") {
-                call.respondRedirect("$prefix${call.cfgSegment()}/configure")
-            }
+            get("/") { call.respondRedirect("$prefix${call.cfgSegment()}/configure") }
             get("/manifest.json") {
-                val settings = call.settings(defaults)
-                call.respond(manifest(providers.get().filter { askProvider(it.name, settings.rank) }, call.origin(server.publicUrl, trustedProxies) + "/logo.png"))
+                val rank = call.settings(defaults).rank
+                val asked = providers.get().filter { askProvider(it.name, rank) }
+                call.respond(manifest(asked, logo = call.origin(server.publicUrl, trustedProxies) + "/logo.png"))
             }
             get("/stream/{type}/{id}.json") {
                 val settings = call.settings(defaults)
@@ -132,32 +128,23 @@ fun Application.addonModule(
                 val rank = settings(defaults).rank
                 providers.get().any { it.providerId == providerId && askProvider(it.name, rank) }
             }
-            get("/catalog/{type}/{id}.json") {
-                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"])
+            fun browse(path: String, answer: suspend ApplicationCall.() -> Unit) = get(path) {
+                if (browseLimit.allow(call.clientAddress(trustedProxies))) call.answer() else call.tooMany()
             }
-            get("/catalog/{type}/{id}/search={q}.json") {
-                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"], query = call.parameters["q"])
-            }
-            get("/catalog/{type}/{id}/skip={n}.json") {
-                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.catalogRoute(catalogs, allowed, type = call.parameters["type"], id = call.parameters["id"], skip = call.parameters["n"]?.toIntOrNull())
-            }
-            get("/meta/{type}/{id}.json") {
-                if (!browseLimit.allow(call.clientAddress(trustedProxies))) return@get call.tooMany()
-                call.metaRoute(client, allowed, type = call.parameters["type"], id = call.parameters["id"])
-            }
+            browse("/catalog/{type}/{id}.json") { catalogRoute(catalogs, allowed) }
+            browse("/catalog/{type}/{id}/search={q}.json") { catalogRoute(catalogs, allowed, query = parameters["q"]) }
+            browse("/catalog/{type}/{id}/skip={n}.json") { catalogRoute(catalogs, allowed, skip = parameters["n"]?.toIntOrNull()) }
+            browse("/meta/{type}/{id}.json") { metaRoute(client, allowed) }
             get("/configure") { call.configureRoute() }
             get("/api/providers") {
                 // Names only: no provider ids, no URLs. Providers the server forbids are not offered.
-                val list = providers.get().filter { askProvider(it.name, defaults.rank) }
-                call.response.headers.append(HttpHeaders.CacheControl, "max-age=60")
-                val array = JsonArray(list.map { provider ->
+                val offered = providers.get().filter { askProvider(it.name, defaults.rank) }
+                call.cacheControl("max-age=60")
+                call.respond(offered.map { provider ->
                     buildJsonObject {
                         put("name", provider.name)
                         put("language", provider.language)
-                        put("types", JsonArray(provider.tvTypes.map { JsonPrimitive(it) }))
+                        put("types", jsonStrings(provider.tvTypes))
                         if (server.shared) return@buildJsonObject
                         val counts = stats.counts(provider.name)
                         put("hits", counts.hits)
@@ -165,28 +152,21 @@ fun Application.addonModule(
                         put("usefulness", stats.classify(provider.name).name.lowercase())
                     }
                 })
-                call.respondText(array.toString(), ContentType.Application.Json)
             }
             get("/api/hosters") {
-                // Hoster names and how often they were seen; nothing else. Shared: names only, alphabetical.
-                call.response.headers.append(HttpHeaders.CacheControl, "max-age=60")
-                val hosters = stats.hosters()
-                val array = JsonArray(
-                    if (server.shared) {
-                        hosters.map { it.first }.sortedBy { it.lowercase() }.map { name -> buildJsonObject { put("name", name) } }
-                    } else {
-                        hosters.map { (name, seen) ->
-                            buildJsonObject {
-                                put("name", name)
-                                put("seen", seen)
-                            }
-                        }
-                    },
-                )
-                call.respondText(array.toString(), ContentType.Application.Json)
+                // Names and how often they were seen, most seen first. Shared: names only, alphabetical.
+                val seen = stats.hosters()
+                val hosters = if (server.shared) seen.sortedBy { (name) -> name.lowercase() } else seen
+                call.cacheControl("max-age=60")
+                call.respond(hosters.map { (name, times) ->
+                    buildJsonObject {
+                        put("name", name)
+                        if (!server.shared) put("seen", times)
+                    }
+                })
             }
             get("/api/server") {
-                call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+                call.cacheControl("no-store")
                 call.respond(serverJson(defaults, server))
             }
         }
@@ -197,6 +177,10 @@ fun Application.addonModule(
         if (prefix.isEmpty()) mountAll() else route(prefix) { mountAll() }
     }
 }
+
+private fun ApplicationCall.cacheControl(value: String) = response.headers.append(HttpHeaders.CacheControl, value)
+
+private fun jsonStrings(values: List<String>) = JsonArray(values.map { JsonPrimitive(it) })
 
 private fun ApplicationCall.clientAddress(trusted: TrustedProxies): String {
     val remote = request.local.remoteAddress
@@ -215,7 +199,7 @@ private fun ApplicationCall.clientAddress(trusted: TrustedProxies): String {
  * page for a failed request, which says nothing); the rest get 429.
  */
 private suspend fun ApplicationCall.tooMany(label: String? = null, configureUrl: String? = null) {
-    response.headers.append(HttpHeaders.CacheControl, "no-store")
+    cacheControl("no-store")
     response.headers.append(HttpHeaders.RetryAfter, "60")
     if (label == null) return respond(HttpStatusCode.TooManyRequests)
     respond(StreamsResponse(listOf(
@@ -272,13 +256,8 @@ class ProviderCache(private val client: EngineClient) {
 
     suspend fun get(): List<ProviderInfoDto> {
         if (System.currentTimeMillis() - at < 60_000L) return value
-        val fresh = try {
-            client.providers()
-        } catch (e: Exception) {
-            null
-        }
-        if (fresh != null) {
-            value = fresh
+        runCatching { client.providers() }.onSuccess {
+            value = it
             at = System.currentTimeMillis()
         }
         return value
@@ -300,12 +279,9 @@ private suspend fun ApplicationCall.streamRoute(service: StreamService, settings
         StreamResult(emptyList(), true)
     }
     // A partial or empty answer must not be cached: the next request may get more.
-    response.headers.append(
-        HttpHeaders.CacheControl,
-        if (result.streams.isNotEmpty() && result.complete) "max-age=60" else "no-store",
-    )
+    cacheControl(if (result.streams.isNotEmpty() && result.complete) "max-age=60" else "no-store")
     val note = if (settings.hint) hintRow(settings.display.label, result, configureUrl) else null
-    respond(StreamsResponse(if (note != null) result.streams + note else result.streams))
+    respond(StreamsResponse(result.streams + listOfNotNull(note)))
 }
 
 private fun sources(n: Int) = if (n == 1) "1 source" else "$n sources"
@@ -314,41 +290,40 @@ private fun sources(n: Int) = if (n == 1) "1 source" else "$n sources"
 internal fun hintRow(label: String, result: StreamResult, configureUrl: String): StremioStream? {
     val lines = ArrayList<String>()
     if (result.loading > 0) {
-        lines += "\u23F3 ${sources(result.loading)} still loading"
+        lines += "⏳ ${sources(result.loading)} still loading"
         lines += "Reopen this title in a few seconds"
     }
-    if (result.hiddenQuality > 0) lines += "\uD83D\uDD0E ${result.hiddenQuality} hidden by your resolution filter"
-    if (result.hiddenHoster > 0) lines += "\uD83D\uDD0E ${result.hiddenHoster} hidden by your hoster filter"
+    if (result.hiddenQuality > 0) lines += "🔎 ${result.hiddenQuality} hidden by your resolution filter"
+    if (result.hiddenHoster > 0) lines += "🔎 ${result.hiddenHoster} hidden by your hoster filter"
     if (lines.isEmpty()) return null
-    val tag = if (result.loading > 0) "\u23F3 loading" else "\uD83D\uDD0E hidden"
+    val tag = if (result.loading > 0) "⏳ loading" else "🔎 hidden"
     return StremioStream(name = "$label\n$tag", description = lines.joinToString("\n"), externalUrl = configureUrl)
 }
 
-private val configureHtml: ByteArray? by lazy {
-    Settings::class.java.getResourceAsStream("/hless/configure.html")?.use { it.readBytes() }
+private val configureHtml: ByteArray by lazy {
+    Settings::class.java.getResourceAsStream("/hless/configure.html")!!.use { it.readBytes() }
 }
 
-/** The configuration page (6a): one static file; it never talks to anything but this server. */
+/** The configuration page: one static file; it never talks to anything but this server. */
 private suspend fun ApplicationCall.configureRoute() {
-    val html = configureHtml ?: return respond(HttpStatusCode.NotFound)
-    response.headers.append(HttpHeaders.CacheControl, "no-store")
+    cacheControl("no-store")
     response.headers.append(
         "Content-Security-Policy",
         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
     )
-    respondBytes(html, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+    respondBytes(configureHtml, ContentType.Text.Html.withCharset(Charsets.UTF_8))
 }
 
 /** What the page needs to start: whether MediaFlow exists, the public URL, and the defaults. No secrets. */
 private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = buildJsonObject {
     put("mediaflow", server.mediaflow)
     put("publicUrl", server.publicUrl)
-    put("denied", JsonArray(defaults.rank.providersDeny.map { JsonPrimitive(it) }))
+    put("denied", jsonStrings(defaults.rank.providersDeny))
     put("defaults", buildJsonObject {
-        put("langs", JsonArray(defaults.rank.langs.map { JsonPrimitive(it) }))
+        put("langs", jsonStrings(defaults.rank.langs))
         put("minH", defaults.rank.minQuality)
         put("maxH", defaults.rank.maxQuality)
-        put("first", JsonArray(defaults.rank.providersFirst.map { JsonPrimitive(it) }))
+        put("first", jsonStrings(defaults.rank.providersFirst))
         put("sort", defaults.rank.sort.name.lowercase())
         put("perProv", defaults.rank.maxPerProvider)
         put("total", defaults.rank.maxStreams)
@@ -359,34 +334,29 @@ private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = bui
         put("smart", defaults.rank.smart)
         put("hint", defaults.hint)
         put("wait", server.waitS)
-        put("order", JsonArray(defaults.rank.order.map { JsonPrimitive(it) }))
-        put("hostOff", JsonArray(defaults.rank.hostersOff.map { JsonPrimitive(it) }))
+        put("order", jsonStrings(defaults.rank.order))
+        put("hostOff", jsonStrings(defaults.rank.hostersOff))
     })
 }
 
 /**
- * Catalog (3b): one home page (or the search results) mapped to hless meta
+ * Catalog: one home page (or the search results) mapped to hless meta
  * items. [skip] picks the home page: 0 -> page 1, 50 -> page 2, and so on.
  */
 private suspend fun ApplicationCall.catalogRoute(
     catalogs: CatalogCache,
     allowed: suspend ApplicationCall.(String) -> Boolean,
-    type: String?,
-    id: String?,
     query: String? = null,
     skip: Int? = null,
 ) {
+    val type = parameters["type"]
     if (type != "movie" && type != "series") return respond(HttpStatusCode.BadRequest)
-    val providerId = HlessId.b64urlDecode(id?.removePrefix("hless-").orEmpty())
+    val providerId = HlessId.b64urlDecode(parameters["id"].orEmpty().removePrefix("hless-"))
         ?: return respond(HttpStatusCode.BadRequest)
     if (!allowed(providerId)) return respond(HttpStatusCode.NotFound)
     val items: List<JsonObject> = try {
-        val results = if (query != null) {
-            catalogs.search(providerId, query)
-        } else {
-            val page = (skip?.coerceAtLeast(0) ?: 0) / 50 + 1
-            catalogs.home(providerId, page)
-        }
+        val results = if (query != null) catalogs.search(providerId, query)
+        else catalogs.home(providerId, page = (skip ?: 0).coerceAtLeast(0) / 50 + 1)
         results
             .filter { it.type in wantedTypes(type) }
             .map {
@@ -398,37 +368,38 @@ private suspend fun ApplicationCall.catalogRoute(
                 }
             }
     } catch (e: Exception) {
-        println("hless: catalog failed for $type/$id: ${e.javaClass.simpleName}")
+        println("hless: catalog failed for $type/${parameters["id"]}: ${e.javaClass.simpleName}")
         return respond(HttpStatusCode.BadGateway)
     }
     val maxAge = if (query == null && items.isNotEmpty()) CatalogCache.HOME_TTL_MS / 1000 else 60
-    response.headers.append(HttpHeaders.CacheControl, "max-age=$maxAge")
+    cacheControl("max-age=$maxAge")
     respond(buildJsonObject { put("metas", JsonArray(items)) })
 }
 
-/** Meta (3b): the engine details of one hless id, mapped to a Stremio meta. */
-private suspend fun ApplicationCall.metaRoute(client: EngineClient, allowed: suspend ApplicationCall.(String) -> Boolean, type: String?, id: String?) {
-    val hless = HlessId.decode(id.orEmpty())
-        ?: return respond(HttpStatusCode.BadRequest)
+/** Meta: the engine details of one hless id, mapped to a Stremio meta. */
+private suspend fun ApplicationCall.metaRoute(client: EngineClient, allowed: suspend ApplicationCall.(String) -> Boolean) {
+    val type = parameters["type"].orEmpty()
+    val id = parameters["id"].orEmpty()
+    val hless = HlessId.decode(id) ?: return respond(HttpStatusCode.BadRequest)
     if (!allowed(hless.providerId)) return respond(HttpStatusCode.NotFound)
     val meta: JsonObject = try {
         val details = client.details(hless.providerId, hless.url, timeoutMs = 30_000)
         buildJsonObject {
-            put("id", id.orEmpty())
-            put("type", type.orEmpty().ifEmpty { details.type })
+            put("id", id)
+            put("type", type)
             put("name", details.name)
             details.posterUrl?.let { put("poster", it) }
             details.backgroundPosterUrl?.let { put("background", it) }
             details.plot?.let { put("description", it) }
             details.year?.let { put("releaseInfo", it.toString()) }
-            put("genres", JsonArray(details.tags.map { JsonPrimitive(it) }))
+            put("genres", jsonStrings(details.tags))
             put("videos", JsonArray(videos(hless, details)))
         }
     } catch (e: Exception) {
         println("hless: meta failed for $type/$id: ${e.javaClass.simpleName}")
         return respond(HttpStatusCode.BadGateway)
     }
-    response.headers.append(HttpHeaders.CacheControl, "max-age=300")
+    cacheControl("max-age=300")
     respond(buildJsonObject { put("meta", meta) })
 }
 
@@ -452,9 +423,9 @@ private fun manifest(providers: List<ProviderInfoDto>, logo: String): JsonObject
     put("name", Config.addonName)
     put("logo", logo)
     put("description", "Streams resolved by CloudStream extensions on your own server.")
-    put("resources", JsonArray(listOf(JsonPrimitive("stream"), JsonPrimitive("catalog"), JsonPrimitive("meta"))))
-    put("types", JsonArray(listOf(JsonPrimitive("movie"), JsonPrimitive("series"), JsonPrimitive("anime"))))
-    put("idPrefixes", JsonArray(listOf(JsonPrimitive("tt"), JsonPrimitive("kitsu:"), JsonPrimitive("hless:"))))
+    put("resources", jsonStrings(listOf("stream", "catalog", "meta")))
+    put("types", jsonStrings(listOf("movie", "series", "anime")))
+    put("idPrefixes", jsonStrings(listOf("tt", "kitsu:", "hless:")))
     put("catalogs", JsonArray(catalogs(providers)))
     put("behaviorHints", buildJsonObject {
         put("configurable", true)
@@ -468,17 +439,13 @@ private fun catalogs(providers: List<ProviderInfoDto>): List<JsonObject> =
         .filter { it.hasMainPage }
         .flatMap { provider ->
             listOf("movie", "series").mapNotNull { type ->
-                if (provider.tvTypes.none { it in wantedTypes(type) }) null
-                else
-                    buildJsonObject {
-                        put("type", type)
-                        put("id", "hless-" + HlessId.b64url(provider.providerId))
-                        put("name", provider.name)
-                        put("extra", JsonArray(listOf(
-                            buildJsonObject { put("name", "search") },
-                            buildJsonObject { put("name", "skip") },
-                        )))
-                    }
+                if (provider.tvTypes.none { it in wantedTypes(type) }) return@mapNotNull null
+                buildJsonObject {
+                    put("type", type)
+                    put("id", "hless-" + HlessId.b64url(provider.providerId))
+                    put("name", provider.name)
+                    put("extra", JsonArray(listOf("search", "skip").map { buildJsonObject { put("name", it) } }))
+                }
             }
         }
 
@@ -493,13 +460,15 @@ fun startAddonServer(service: StreamService, client: EngineClient, providers: Pr
         addonModule(
             service, client, Config.secret,
             defaults = Settings.fromConfig(),
-            server = ServerInfo(mediaflow = MediaFlow.configured(), publicUrl = Config.publicUrl, shared = Config.shared, waitS = Config.deadlineMs / 1000),
+            server = ServerInfo(
+                mediaflow = MediaFlow.configured(),
+                publicUrl = Config.publicUrl,
+                shared = Config.shared,
+                waitS = Config.deadlineMs / 1000,
+            ),
             rateLimit = Config.rateLimit,
             trustedProxies = Config.trustedProxies,
             providers = providers,
-            healthy = {
-                runCatching { client.health().extensions.phase in setOf("ready", "safe_mode") }.getOrDefault(false)
-            },
         )
     }.start(wait = true)
 }

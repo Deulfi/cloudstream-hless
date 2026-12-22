@@ -79,7 +79,6 @@ class LinkFactsTest {
         )
         assertEquals(Kind.MEDIA, facts.kind)
         assertEquals(20.5, facts.durationSec)
-        assertEquals(false, facts.live)
     }
 
     @Test
@@ -87,12 +86,11 @@ class LinkFactsTest {
         val facts = assertNotNull(parseHls("#EXTM3U\n#EXTINF:6,\ns1.ts\n#EXTINF:6,\ns2.ts\n"))
         assertEquals(Kind.MEDIA, facts.kind)
         assertNull(facts.durationSec)
-        assertEquals(true, facts.live)
     }
 
     @Test
     fun `a byte order mark and leading blank lines are tolerated`() {
-        assertEquals(Kind.MEDIA, parseHls("﻿\r\n\r\n#EXTM3U\r\n#EXTINF:5,\r\ns.ts\r\n#EXT-X-ENDLIST\r\n")?.kind)
+        assertEquals(Kind.MEDIA, parseHls("\uFEFF\r\n\r\n#EXTM3U\r\n#EXTINF:5,\r\ns.ts\r\n#EXT-X-ENDLIST\r\n")?.kind)
     }
 
     @Test

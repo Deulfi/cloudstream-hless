@@ -1,81 +1,61 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.CloudDirs
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import com.lagradost.macos.CloudDirs
 import java.io.File
-import java.nio.file.AtomicMoveNotSupportedException
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * A small JSON object store on one file: `{key: {"at": <epochMs>, "value": …}}`.
- * Reads scan the whole file; writes are atomic (temp file + rename) and happen
- * at most once every 30 s and on [close].
+ * A small key-value store in one JSON file: `{key: {"at": <epochMs>, "value": …}}`.
+ * It is kept in memory; the file is replaced as a whole, at most once every 30 s and on
+ * [flush], by a thread of its own, so a request never waits for the disk.
  */
 class JsonFileStore(
     private val file: File,
     private val clock: () -> Long = System::currentTimeMillis,
-    /** Entries older than this are dropped when the file is loaded and saved. */
-    private val maxAgeMs: Long = TimeUnit.DAYS.toMillis(31),
-    /** Write the file on a background thread, so a request never waits for the disk. */
-    private val background: Boolean = true,
-    /** The same for entries whose value is null ("not there"), which expire much sooner. */
-    private val nullMaxAgeMs: Long = maxAgeMs,
+    /** How long entries whose value is null ("not there") are kept; the others stay for 31 days. */
+    private val nullMaxAgeMs: Long = MAX_AGE_MS,
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
-    private val data = ConcurrentHashMap<String, JsonElement>()
-    private val lock = ReentrantLock()
-    private var lastSaveAt = 0L
+    private val data = ConcurrentHashMap<String, JsonObject>()
+    private val lastSaveAt = AtomicLong()
 
     init {
-        if (file.exists()) {
-            val parsed = runCatching { json.parseToJsonElement(file.readText()) }.getOrNull()
-            val obj = parsed as? JsonObject
-            if (obj != null) {
-                for ((key, entry) in obj) data[key] = entry
-            }
-        }
-        sweep(clock())
+        val stored = runCatching { Json.parseToJsonElement(file.readText()) as JsonObject }.getOrNull()
+        stored?.forEach { (key, entry) -> if (entry is JsonObject) data[key] = entry }
+        dropOld()
     }
 
-    private val saver by lazy {
-        java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-            Thread(task, "hless-store-save").apply { isDaemon = true }
-        }
+    private fun ageOf(entry: JsonObject): Long = clock() - (entry.text("at")?.toLongOrNull() ?: 0)
+
+    private fun dropOld() {
+        data.values.removeIf { ageOf(it) > if (it["value"] == JsonNull) nullMaxAgeMs else MAX_AGE_MS }
     }
 
-    private fun ageOf(entry: JsonElement, now: Long): Long {
-        val at = (entry as? JsonObject)?.get("at")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-        return now - at
-    }
-
-    /** Drops entries that no cache reads any more (expired ones were only ever ignored, never removed). */
-    private fun sweep(now: Long) {
-        data.entries.removeIf {
-            val empty = (it.value as? JsonObject)?.get("value") === JsonNull
-            ageOf(it.value, now) > (if (empty) nullMaxAgeMs else maxAgeMs)
-        }
-    }
-
-    fun get(key: String): JsonElement? = data[key]
+    /** The value of [key], unless it was stored [maxAgeMs] ago or earlier. */
+    fun get(key: String, maxAgeMs: Long = Long.MAX_VALUE): JsonElement? =
+        data[key]?.takeIf { ageOf(it) < maxAgeMs }?.get("value")
 
     /** The keys that start with [prefix]. */
     fun keys(prefix: String): List<String> = data.keys.filter { it.startsWith(prefix) }
 
     fun put(key: String, value: JsonElement) {
         data[key] = buildJsonObject {
-            put("at", JsonPrimitive(clock()))
+            put("at", clock())
             put("value", value)
         }
         saveIfDue()
@@ -85,111 +65,86 @@ class JsonFileStore(
         if (data.remove(key) != null) saveIfDue()
     }
 
-    fun close() {
-        lock.withLock {
-            if (data.isNotEmpty() || lastSaveAt == 0L) saveNow()
-        }
-        if (background) saver.shutdown()
-    }
-
     private fun saveIfDue() {
         val now = clock()
-        val due = lock.withLock {
-            if (now - lastSaveAt < 30_000) false else { lastSaveAt = now; true }
-        }
-        if (!due) return
-        if (!background) { lock.withLock { saveNow(now) }; return }
+        val last = lastSaveAt.get()
+        if (now - last >= SAVE_EVERY_MS && lastSaveAt.compareAndSet(last, now)) saver.execute { save() }
+    }
+
+    /** Writes the file now and waits for it. */
+    fun flush() {
+        saver.submit { save() }.get()
+    }
+
+    private fun save() {
         try {
-            saver.execute {
-                try { lock.withLock { saveNow(now) } } catch (e: Exception) { println("hless: could not save ${file.name}: ${e.javaClass.simpleName}") }
-            }
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
-            // closed: the final save already ran
+            dropOld()
+            file.parentFile.mkdirs()
+            val temp = File("${file.path}.tmp")
+            temp.writeText(Json.encodeToString(JsonObject(data)))
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (e: IOException) {
+            println("hless: could not save ${file.name}: ${e.javaClass.simpleName}")
         }
     }
 
-    private fun saveNow(now: Long = clock()) {
-        val parent = file.parentFile
-        if (parent != null) parent.mkdirs()
-        sweep(now)
-        val payload = buildJsonObject {
-            for ((key, entry) in data) put(key, entry)
-        }
-        val temp = File(parent, file.name + ".tmp")
-        temp.writeText(json.encodeToString(JsonObject.serializer(), payload))
-        try {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: AtomicMoveNotSupportedException) {
-            // ponytail: atomic move unsupported on this filesystem; plain rename
-            // is still crash-safe enough for caches.
-            if (!temp.renameTo(file)) {
-                file.delete()
-                if (!temp.renameTo(file)) {
-                    temp.delete()
-                    throw IllegalStateException("could not save ${file.name}")
-                }
-            }
-        }
-        lastSaveAt = now
+    private companion object {
+        val MAX_AGE_MS = TimeUnit.DAYS.toMillis(31)
+        const val SAVE_EVERY_MS = 30_000L
+
+        /** One thread for all stores, so no file is ever written twice at the same time. */
+        val saver = Executors.newSingleThreadExecutor { task -> Thread(task, "hless-store-save").apply { isDaemon = true } }
     }
 }
+
+/** The value of [key] as a [T]; null when there is none, it is too old or it is something else. */
+internal inline fun <reified T> JsonFileStore.read(key: String, maxAgeMs: Long = Long.MAX_VALUE): T? =
+    get(key, maxAgeMs)?.let { value -> runCatching { Json.decodeFromJsonElement<T>(value) }.getOrNull() }
+
+internal inline fun <reified T> JsonFileStore.write(key: String, value: T) = put(key, Json.encodeToJsonElement(value))
 
 /**
- * Cache of resolved /links data per (imdb, providerId).
- * Hits last 30 days, misses 10 minutes; "this site does not have the series at all" lasts 3 hours.
+ * The address of a title's page at a provider, or that the provider does not have it.
+ * The resolver picks the [title] keys: a whole title, one season or one episode.
  */
-class MatchCache(
-    private val store: JsonFileStore,
-    private val clock: () -> Long = System::currentTimeMillis,
-) {
-    sealed class Entry {
-        data class Hit(val url: String, val at: Long) : Entry()
-        data class Miss(val at: Long) : Entry()
-        data object Absent : Entry()
+class MatchCache(private val store: JsonFileStore) {
+    sealed interface Entry {
+        data class Hit(val url: String) : Entry
+        data object Miss : Entry
+        data object Absent : Entry
     }
 
-    fun lookup(imdb: String, providerId: String, missTtl: Long = MISS_TTL): Entry {
-        val stored = store.get(key(imdb, providerId)) as? JsonObject ?: return Entry.Absent
-        val at = stored.get("at")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-        val age = clock() - at
-        val value = stored.get("value")
-        return when {
-            value == null || value === JsonNull -> if (age < missTtl) Entry.Miss(at) else Entry.Absent
-            age < HIT_TTL -> Entry.Hit(value.jsonPrimitive.content, at)
-            else -> Entry.Absent
+    fun lookup(title: String, providerId: String, missTtlMs: Long = MISS_TTL_MS): Entry {
+        val key = key(title, providerId)
+        return when (val url = store.get(key, HIT_TTL_MS)) {
+            null -> Entry.Absent
+            JsonNull -> if (store.get(key, missTtlMs) == null) Entry.Absent else Entry.Miss
+            else -> Entry.Hit(url.jsonPrimitive.content)
         }
     }
 
-    fun store(imdb: String, providerId: String, url: String?) {
-        store.put(key(imdb, providerId), url?.let { JsonPrimitive(it) } ?: JsonNull)
-    }
+    fun store(title: String, providerId: String, url: String?) = store.put(key(title, providerId), JsonPrimitive(url))
 
-    fun forget(imdb: String, providerId: String) {
-        store.remove(key(imdb, providerId))
-    }
+    fun forget(title: String, providerId: String) = store.remove(key(title, providerId))
 
-    private fun key(imdb: String, providerId: String) = "$imdb|$providerId"
+    private fun key(title: String, providerId: String) = "$title|$providerId"
 
     companion object {
-        private val HIT_TTL = TimeUnit.DAYS.toMillis(30)
-        private val MISS_TTL = TimeUnit.MINUTES.toMillis(10)
-        val SERIES_MISS_TTL = TimeUnit.HOURS.toMillis(3)
+        private val HIT_TTL_MS = TimeUnit.DAYS.toMillis(30)
+        private val MISS_TTL_MS = TimeUnit.MINUTES.toMillis(10)
+        /** For "this site does not have the series at all". */
+        val SERIES_MISS_TTL_MS = TimeUnit.HOURS.toMillis(3)
     }
 }
 
-/** The process-wide stores, rooted at the engine's data directory. */
+/** The process-wide stores, in the engine's data directory. */
 object HlessStores {
-    private val dataDir: File by lazy { File(CloudDirs.home, "hless") }
+    private val dataDir = File(CloudDirs.home, "hless")
 
-    val matchStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "matches.json"), nullMaxAgeMs = MatchCache.SERIES_MISS_TTL) }
-    val titleStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "titles.json")) }
-    val kitsuStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "kitsu.json")) }
-    val statsStore: JsonFileStore by lazy { JsonFileStore(File(dataDir, "stats.json")) }
+    val matchStore = JsonFileStore(File(dataDir, "matches.json"), nullMaxAgeMs = MatchCache.SERIES_MISS_TTL_MS)
+    val titleStore = JsonFileStore(File(dataDir, "titles.json"))
+    val kitsuStore = JsonFileStore(File(dataDir, "kitsu.json"))
+    val statsStore = JsonFileStore(File(dataDir, "stats.json"))
 
-    fun shutdown() {
-        runCatching { matchStore.close() }
-        runCatching { titleStore.close() }
-        runCatching { kitsuStore.close() }
-        runCatching { statsStore.close() }
-    }
+    fun flush() = listOf(matchStore, titleStore, kitsuStore, statsStore).forEach { it.flush() }
 }

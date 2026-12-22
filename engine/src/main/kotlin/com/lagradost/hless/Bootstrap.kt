@@ -1,11 +1,10 @@
 package com.lagradost.hless
 
 import com.lagradost.macos.models.RepoPluginDto
-import com.lagradost.macos.models.RepositoryDto
 import kotlinx.coroutines.delay
 
 /**
- * 2b: sync the configured repositories and install the configured plugins so
+ * Syncs the configured repositories and installs the configured plugins, so
  * the container needs no manual API calls. One repository failing must not
  * stop the others; nothing is ever uninstalled here.
  */
@@ -32,7 +31,7 @@ suspend fun bootstrap(client: EngineClient, autoUpdate: Boolean = Config.extensi
 internal suspend fun syncAndInstall(client: EngineClient, address: String) {
     // The engine knows a repository only by its resolved URL, not by the short code or link that led there.
     val url = try {
-        syncRepo(client, address).url
+        client.syncRepo(address).url
     } catch (e: Exception) {
         println("hless: repo $address failed: ${e.message}")
         return
@@ -59,19 +58,7 @@ internal suspend fun syncAndInstall(client: EngineClient, address: String) {
     }
 }
 
-private suspend fun syncRepo(client: EngineClient, url: String): RepositoryDto =
-    try {
-        client.syncRepo(url, installAll = false)
-    } catch (e: EngineException) {
-        if (e.code != "consent_required") throw e
-        client.consent(url)
-        client.syncRepo(url, installAll = false)
-    }
-
-/**
- * The engine gates installs behind per-repo consent, but not syncs, so the
- * consent answer can only surface here. Grant it once and retry.
- */
+/** The engine installs nothing from a repository before someone agreed to it once: configuring the repository was that. */
 internal suspend fun installWithConsent(client: EngineClient, url: String, internalName: String) {
     try {
         client.install(url, internalName)
@@ -82,14 +69,10 @@ internal suspend fun installWithConsent(client: EngineClient, url: String, inter
     }
 }
 
-/**
- * Step 3 of 2b: `["*"]` selects all entries; otherwise those whose
- * `internalName` equals a listed name, ignoring case.
- */
+/** `*` selects all entries; otherwise those with a listed `internalName`, ignoring case. */
 fun choosePlugins(catalog: List<RepoPluginDto>, wanted: List<String>): List<RepoPluginDto> {
     if ("*" in wanted) return catalog
-    val names = wanted.map { it.lowercase() }
-    return catalog.filter { it.internalName.lowercase() in names }
+    return catalog.filter { plugin -> wanted.any { it.equals(plugin.internalName, ignoreCase = true) } }
 }
 
 private suspend fun logPlugins(client: EngineClient) {
@@ -101,8 +84,6 @@ private suspend fun logPlugins(client: EngineClient) {
     }
     println("hless: plugins")
     for (plugin in plugins) {
-        println(
-            "  ${plugin.name}: state=${plugin.state}, providers=${plugin.providers.size}, lastError=${plugin.lastError}",
-        )
+        println("  ${plugin.name}: state=${plugin.state}, providers=${plugin.providers.size}, lastError=${plugin.lastError}")
     }
 }

@@ -2,20 +2,16 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.EpisodeDto
-import com.lagradost.macos.models.HealthDto
-import com.lagradost.macos.models.HomePageDto
 import com.lagradost.macos.models.LinksResponseDto
-import com.lagradost.macos.models.PluginDto
 import com.lagradost.macos.models.ProviderInfoDto
-import com.lagradost.macos.models.RepoPluginDto
-import com.lagradost.macos.models.RepositoryDto
 import com.lagradost.macos.models.SearchResultDto
-import com.lagradost.macos.models.SolvePendingDto
 import com.lagradost.macos.models.StreamLinkDto
 import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -38,7 +34,7 @@ class StreamServiceImplTest {
         StreamLinkDto(url = url, name = "n", source = "s", quality = 1080, type = "M3U8")
 
     private class FakeTitles : TitleLookup {
-        override suspend fun lookup(type: String, imdb: String): TitleInfo = TitleInfo(listOf("Test Movie"), 2020)
+        override suspend fun lookup(type: String, id: String): TitleInfo = TitleInfo(listOf("Test Movie"), 2020)
     }
 
     private class FakeClient(
@@ -51,23 +47,13 @@ class StreamServiceImplTest {
         private val resultType: String = "Movie",
         /** Links told one by one, each after this many milliseconds; then the call fails if the provider is in [fail]. */
         private val trickleMs: Map<String, List<Long>> = emptyMap(),
-    ) : EngineClient {
-        override suspend fun linksAsFound(
-            providerId: String, data: String, budgetMs: Long, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit,
-        ) {
-            val waits = trickleMs[providerId] ?: return super.linksAsFound(providerId, data, budgetMs, onSubtitle, onLink)
-            links.getValue(providerId).zip(waits).forEach { (link, wait) -> delay(wait); onLink(link) }
-            if (providerId in fail) throw IllegalStateException("cut short")
-        }
-
+    ) : EngineClient by unusedEngine {
         val linkCalls = ConcurrentHashMap<String, Int>()
-        val linkData = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val linkData = ConcurrentLinkedQueue<String>()
         /** (provider, nanoTime) of each search, in the order the searches began. */
-        val searches = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Long>>()
+        val searches = ConcurrentLinkedQueue<Pair<String, Long>>()
 
-        override suspend fun health(): HealthDto = error("not used")
-        override suspend fun awaitReady(timeoutMs: Long) = Unit
-        override suspend fun providers(timeoutMs: Long): List<ProviderInfoDto> = providers
+        override suspend fun providers() = providers
         override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
             searches += providerId to System.nanoTime()
             searchDelayMs[providerId]?.let { delay(it) }
@@ -77,24 +63,20 @@ class StreamServiceImplTest {
         }
         override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto =
             details ?: DetailsDto(provider = providerId, url = url, name = "Test Movie", type = "Movie", movieData = "data-$providerId")
-        override suspend fun home(providerId: String, page: Int, timeoutMs: Long): HomePageDto = error("not used")
-        override suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto {
+        override suspend fun links(providerId: String, data: String): LinksResponseDto {
             linkCalls.merge(providerId, 1, Int::plus)
             linkData += data
             linksDelayMs[providerId]?.let { delay(it) }
             if (providerId in fail) throw IllegalStateException("boom")
-            return LinksResponseDto(provider = providerId, links = links[providerId] ?: emptyList())
+            return LinksResponseDto(provider = providerId, links = links[providerId].orEmpty())
         }
-        override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
-        override suspend fun syncRepo(url: String, installAll: Boolean, timeoutMs: Long): RepositoryDto = error("not used")
-        override suspend fun consent(url: String, timeoutMs: Long) = Unit
-        override suspend fun repoPlugins(url: String, timeoutMs: Long): List<RepoPluginDto> = emptyList()
-        override suspend fun install(repoUrl: String, internalName: String, timeoutMs: Long): PluginDto = error("not used")
-        override suspend fun plugins(timeoutMs: Long): List<PluginDto> = emptyList()
-
-        override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
-
-        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
+        override suspend fun linksAsFound(
+            providerId: String, data: String, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit,
+        ) {
+            val waits = trickleMs[providerId] ?: return links(providerId, data).links.forEach(onLink)
+            links.getValue(providerId).zip(waits).forEach { (link, wait) -> delay(wait); onLink(link) }
+            if (providerId in fail) throw IllegalStateException("cut short")
+        }
     }
 
     private fun service(
@@ -114,11 +96,9 @@ class StreamServiceImplTest {
         stats = stats, prefetch = prefetch, gateHoldMs = gateHoldMs, matches = matches, emptyWaitMs = emptyWaitMs,
     ).also { services += it }
 
-    private fun freshMatches() =
-        MatchCache(JsonFileStore(java.io.File(kotlin.io.path.createTempDirectory("hless-matches").toString(), "m.json"), background = false))
+    private fun freshMatches() = MatchCache(tempStore())
 
-    private fun freshStats() =
-        ProviderStats(JsonFileStore(java.io.File(kotlin.io.path.createTempDirectory("hless-stats").toString(), "s.json"), background = false))
+    private fun freshStats() = ProviderStats(tempStore())
 
     @Test
     fun `deadline returns what is ready and later calls get the rest`() = runBlocking {
@@ -197,11 +177,10 @@ class StreamServiceImplTest {
             searchDelayMs = many.associate { it.providerId to 60_000L },
         )
         val service = service(fake, deadlineMs = 300, minWaitMs = 100, quietMs = 100)
-        service.streams("movie", "tt0000011", Settings())            // starts 160 tasks that stay running
+        assertEquals(160, service.streams("movie", "tt0000011", Settings()).loading)   // and they stay running
         val refused = service.streams("movie", "tt0000012", Settings())
-        assertEquals(0, refused.streams.size)
         assertFalse(refused.complete)
-        assertEquals(null, fake.linkCalls["p1"])
+        assertEquals(0, refused.loading)   // nothing was started for it
     }
 
     @Test
@@ -375,7 +354,7 @@ class StreamServiceImplTest {
         val begun = fake.searches.toList()
         val useful = begun.first { it.first == "useful" }.second
         val ghost = begun.firstOrNull { it.first == "ghost" }?.second
-        assertEquals(true, ghost == null || (ghost - useful) / 1_000_000 >= 450, "the dormant provider searched too early")
+        assertTrue(ghost == null || (ghost - useful) / 1_000_000 >= 450, "the dormant provider searched too early")
     }
 
     @Test
@@ -454,7 +433,7 @@ class StreamServiceImplTest {
         assertEquals(1, result.loading)
     }
 
-    private fun timeoutService(fake: FakeClient, stats: ProviderStats, gate: kotlinx.coroutines.sync.Semaphore) = StreamServiceImpl(
+    private fun timeoutService(fake: FakeClient, stats: ProviderStats, gate: Semaphore) = StreamServiceImpl(
         fake, titles = FakeTitles(), prober = NoProbe, deadlineMs = 300, minWaitMs = 100, quietMs = 100, emptyWaitMs = 0,
         stats = stats, prefetch = false, matches = freshMatches(), providerTimeoutMs = 400, searchGate = gate,
     ).also { services += it }
@@ -462,7 +441,7 @@ class StreamServiceImplTest {
     @Test
     fun `a provider that timed out waiting for a search place is not counted as failing`() = runBlocking {
         val stats = freshStats()
-        val gate = kotlinx.coroutines.sync.Semaphore(1)
+        val gate = Semaphore(1)
         gate.acquire()   // every place taken, for longer than the provider may take
         val fake = FakeClient(providers = listOf(provider("queued")))
         timeoutService(fake, stats, gate).streams("movie", "tt0000044", Settings())
@@ -475,7 +454,7 @@ class StreamServiceImplTest {
     fun `a provider that timed out in its own search is counted as failing`() = runBlocking {
         val stats = freshStats()
         val fake = FakeClient(providers = listOf(provider("slow")), searchDelayMs = mapOf("slow" to 60_000L))
-        timeoutService(fake, stats, kotlinx.coroutines.sync.Semaphore(1)).streams("movie", "tt0000045", Settings())
+        timeoutService(fake, stats, Semaphore(1)).streams("movie", "tt0000045", Settings())
         delay(600)
         assertEquals(1, stats.counts("slow").fails)
     }

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """How far each installed provider gets: search -> details -> links.
 
-    python3 scripts/compat_report.py --engine http://127.0.0.1:17171 --token TOKEN
+    python3 scripts/compat_report.py --engine http://127.0.0.1:17172 --token TOKEN
         [--query "Inception"] [--out report.md] [--timeout 30]
 
-Talks to a running engine (started on its own
-alone). Standard library only. Never prints URLs, headers or the token.
+The addon's own engine has a random token, so start one by itself, on a copy of the
+data folder and with a token of your choice (at least 8 characters):
+
+    HLESS_DATA=/path/to/copy HLESS_JAR=engine/build/libs/daemon.jar \\
+        sh scripts/hless-entrypoint.sh com.lagradost.hless.EngineMainKt 17172 TOKEN
+
+Standard library only. Never prints URLs, headers or the token.
 """
 import argparse
 import json
@@ -87,7 +92,7 @@ def check(base, token, provider, query, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--engine", default="http://127.0.0.1:17171")
+    parser.add_argument("--engine", default="http://127.0.0.1:17172")
     parser.add_argument("--token", required=True)
     parser.add_argument("--query", default="Inception")
     parser.add_argument("--out")

@@ -16,17 +16,14 @@ import java.util.concurrent.ConcurrentHashMap
  * the movie and the series catalog of a provider are the same page. Stremio asks for all
  * catalogs at once, so only a few are fetched at a time. Failures and empty pages are not kept.
  */
-internal class CatalogCache(
-    private val client: EngineClient,
-    private val homeTtlMs: Long = HOME_TTL_MS,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-) {
+internal class CatalogCache(private val client: EngineClient) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val entries = ConcurrentHashMap<String, CompletableDeferred<List<SearchResultDto>>>()
     private val gate = Semaphore(CONCURRENCY)
 
     suspend fun home(providerId: String, page: Int): List<SearchResultDto> =
-        shared("home|$page|$providerId", homeTtlMs) {
-            client.home(providerId, page, timeoutMs = 30_000).lists.flatMap { it.items }
+        shared("home|$page|$providerId", HOME_TTL_MS) {
+            client.home(providerId, page).lists.flatMap { it.items }
         }
 
     suspend fun search(providerId: String, query: String): List<SearchResultDto> =

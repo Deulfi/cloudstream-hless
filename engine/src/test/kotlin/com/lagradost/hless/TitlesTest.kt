@@ -1,16 +1,14 @@
 package com.lagradost.hless
 
-import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class TitlesTest {
     @Test
     fun `a title without a tmdb key is cached from cinemeta`() = runBlocking {
-        val store = JsonFileStore(File(createTempDirectory("hless-titles").toString(), "titles.json"))
+        val store = tempStore()
         val cinemetaCalls = AtomicInteger(0)
         val src = TitleSource(
             store = store,
@@ -29,7 +27,7 @@ class TitlesTest {
 
     @Test
     fun `a tmdb failure falls back to cinemeta but is not remembered`() = runBlocking {
-        val store = JsonFileStore(File(createTempDirectory("hless-titles").toString(), "titles.json"))
+        val store = tempStore()
         val cinemetaCalls = AtomicInteger(0)
         val tmdbCalls = AtomicInteger(0)
         var tmdbWorks = false
@@ -58,7 +56,7 @@ class TitlesTest {
 
     @Test
     fun `cache key includes the language list`() = runBlocking {
-            val shared = JsonFileStore(File(createTempDirectory("hless-titles").toString(), "titles.json"))
+        val shared = tempStore()
         val cinemetaCalls = AtomicInteger(0)
         fun source(langs: List<String>) = TitleSource(
             store = shared,
@@ -77,7 +75,7 @@ class TitlesTest {
 
     @Test
     fun `the runtime survives the disk cache`() = runBlocking {
-        val store = JsonFileStore(File(createTempDirectory("hless-titles").toString(), "titles.json"))
+        val store = tempStore()
         val tmdbCalls = AtomicInteger(0)
         val src = TitleSource(
             store = store,

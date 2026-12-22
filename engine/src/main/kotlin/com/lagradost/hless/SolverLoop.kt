@@ -3,26 +3,22 @@ package com.lagradost.hless
 import com.lagradost.macos.models.SolvePendingDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -31,9 +27,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Remembers hosts the solver could not solve, so a doomed host does not keep
- * the solver's worker busy (a single-worker solver spends 12-15 s on every
- * failed attempt) while solvable hosts wait behind it. Each failure in a row
- * doubles the pause, up to two hours. Pure and clock-driven so it can be tested.
+ * the solver busy (a failed attempt takes about a minute) while solvable hosts
+ * wait behind it. Each failure in a row doubles the pause, up to two hours.
  */
 class HostCooldown(private val cooldownMs: Long, private val clock: () -> Long = System::currentTimeMillis) {
     private val until = ConcurrentHashMap<String, Long>()
@@ -82,8 +77,7 @@ internal fun solutionCookieHeader(host: String, cookies: JsonArray, maxLength: I
         val name = c.text("name") ?: continue
         val value = c.text("value") ?: continue
         val domain = c.text("domain")?.trimStart('.')?.lowercase()
-        val h = host.lowercase()
-        if (!domain.isNullOrEmpty() && h != domain && !h.endsWith(".$domain")) continue
+        if (!domain.isNullOrEmpty() && host != domain && !host.endsWith(".$domain")) continue
         if (!COOKIE_NAME.matches(name) || value.any { it.code !in 32..126 || it == ';' }) continue
         val part = "$name=$value"
         if (length + part.length + 2 > maxLength) continue
@@ -93,32 +87,32 @@ internal fun solutionCookieHeader(host: String, cookies: JsonArray, maxLength: I
     return parts.joinToString("; ").ifEmpty { null }
 }
 
-/** A plain field as text, or null when it is missing, null, an object or a list (a solver may answer in any shape). */
-private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.contentOrNull
-
-/** What a solver's `/v1` answer says. */
+/** What came of asking the solver. */
 internal sealed class SolverAnswer {
-    object Unreadable : SolverAnswer()
-    class Refused(val why: String) : SolverAnswer()
     class Solved(val cookieHeader: String, val userAgent: String?) : SolverAnswer()
+    /** [refused]: the solver tried, and the site did not let it through. Otherwise the solver or the engine is at fault. */
+    class Failed(val why: String, val refused: Boolean) : SolverAnswer()
 }
 
 /**
  * Reads a FlareSolverr-style answer. Never throws: a field of the wrong type counts
  * as missing, so a solver that answers in another shape is a refusal, not a crash.
  */
-internal fun readSolverAnswer(host: String, body: String): SolverAnswer {
-    val root = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return SolverAnswer.Unreadable
-    if (root.text("status") != "ok") return SolverAnswer.Refused("message=${root.text("message") ?: root.text("detail")}")
-    val solution = root["solution"] as? JsonObject
+internal fun readSolverAnswer(host: String, status: Int, body: String): SolverAnswer {
+    val root = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject
+        ?: return SolverAnswer.Failed("bad solver response (HTTP $status)", refused = false)
+    if (root.text("status") != "ok") {
+        return SolverAnswer.Failed("message=${root.text("message") ?: root.text("detail")}", refused = true)
+    }
+    val solution = root.obj("solution")
     val cookieHeader = (solution?.get("cookies") as? JsonArray)?.let { solutionCookieHeader(host, it) }
-        ?: return SolverAnswer.Refused("no cookies in solution")
-    return SolverAnswer.Solved(cookieHeader, solution?.text("userAgent"))
+        ?: return SolverAnswer.Failed("no cookies in solution", refused = true)
+    return SolverAnswer.Solved(cookieHeader, solution.text("userAgent"))
 }
 
 /**
  * Feeds parked Cloudflare challenge tasks to a FlareSolverr-compatible
- * service (plan 3a). Each task is handled once, and tasks of one site that are
+ * service. Each task is handled once, and tasks of one site that are
  * parked while it is being solved share the answer. The solver, this container
  * and MediaFlow must leave through the same public IP or the clearance
  * cookie is useless.
@@ -144,8 +138,9 @@ class SolverLoop(
     private class Site {
         val lock = Mutex()
         var solvedAt = 0L
-        var solution: SolveOutcome.Solved? = null
+        var solution: SolverAnswer.Solved? = null
     }
+
     private val sites = ConcurrentHashMap<String, Site>()
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -155,30 +150,27 @@ class SolverLoop(
         // (Byparr's "ran out of time") or a dropped connection. A new connection per call is never stale.
         .retryOnConnectionFailure(false)
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .dispatcher(dispatcher(total = 64, perHost = 64))
         .build()
 
     fun start(scope: CoroutineScope) {
         scope.launch {
-            val permits = Semaphore(concurrency())
-            loop(scope, permits)
+            loop(scope, Semaphore(concurrency()))
         }
     }
 
     private suspend fun concurrency(): Int {
         if (maxConcurrent > 0) return maxConcurrent
-        val workers = withContext(Dispatchers.IO) {
-            runCatching {
-                http.newCall(Request.Builder().url("$solverUrl/health").build()).execute().use { response ->
-                    (Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject["workers"] as? JsonPrimitive)?.intOrNull
-                }
-            }.getOrNull()
-        }
+        val health = Request.Builder().url("$solverUrl/health").build()
+        val workers = runCatching {
+            http.newCall(health).await { Json.parseToJsonElement(it.body.string()).jsonObject["workers"]?.jsonPrimitive?.int }
+        }.getOrNull()
         return (workers ?: 2).coerceIn(1, 4)
     }
 
     private suspend fun loop(scope: CoroutineScope, permits: Semaphore) {
         while (true) {
-            val tasks: List<SolvePendingDto> = try {
+            val tasks = try {
                 client.pendingSolves(25_000)
             } catch (e: CancellationException) {
                 throw e
@@ -193,7 +185,7 @@ class SolverLoop(
             var started = 0
             for (task in tasks) {
                 if (!handled.add(task.taskId)) continue
-                val host = task.targetUrl.toHttpUrlOrNull()?.host ?: "?"
+                val host = hostOf(task.targetUrl) ?: "?"
                 // A challenge is parked at this site: its providers wait for it in the engine (up to a
                 // minute and a half each, holding one of its few search places). Do not start more
                 // of them while it is dealt with. See BlockedHosts.
@@ -213,7 +205,7 @@ class SolverLoop(
                             site.solution = solve(task, host)
                             site.solvedAt = System.currentTimeMillis()
                         } else {
-                            answer(task, site.solution?.cookies ?: GIVE_UP_COOKIE, site.solution?.agent)
+                            answer(task, site.solution?.cookieHeader ?: GIVE_UP_COOKIE, site.solution?.userAgent)
                         }
                     }
                 }
@@ -225,101 +217,64 @@ class SolverLoop(
     }
 
     /** The clearance, or null when there is none; the engine has been told either way. */
-    private suspend fun solve(task: SolvePendingDto, host: String): SolveOutcome.Solved? {
+    private suspend fun solve(task: SolvePendingDto, host: String): SolverAnswer.Solved? {
         println("hless: solve.started host=$host")
+        val askedAt = System.currentTimeMillis()
+        val failure = when (val solved = ask(task, host)) {
+            is SolverAnswer.Failed -> solved
+            is SolverAnswer.Solved -> {
+                if (answer(task, solved.cookieHeader, solved.userAgent)) {
+                    println("hless: solve.completed host=$host")
+                    if (task.userAgent != null && solved.userAgent != null && solved.userAgent != task.userAgent) {
+                        println("hless: solve.own_browser host=$host the solver presented its own browser; requests to this site present it too")
+                    }
+                    cooldown.solved(host)
+                    BlockedHosts.unblock(host)
+                    return solved
+                }
+                SolverAnswer.Failed("the engine did not take the cookies", refused = false)
+            }
+        }
+        println("hless: solve.failed host=$host ${failure.why}")
+        // No answer within the time limit counts as a refusal too: the solver got stuck on this site.
+        val refused = failure.refused || System.currentTimeMillis() - askedAt >= timeoutMs
+        // A challenge nobody solves holds one of the engine's few search places for a minute and a
+        // half, so the site's providers are not asked again at once, even if only the solver is down.
+        BlockedHosts.block(host, if (refused) cooldown.failed(host) else minOf(cooldownMs, SOLVER_DOWN_MS))
+        answer(task, GIVE_UP_COOKIE)
+        return null
+    }
+
+    private suspend fun ask(task: SolvePendingDto, host: String): SolverAnswer {
         val body = buildJsonObject {
             put("cmd", "request.get")
             put("url", task.targetUrl)
             put("maxTimeout", timeoutMs)
             if (task.userAgent != null) put("userAgent", task.userAgent)
         }
-        val askedAt = System.currentTimeMillis()
-        val solved = try {
-            withContext(Dispatchers.IO) { requestSolution(task, host, body.toString()) }
+        val request = Request.Builder().url("$solverUrl/v1").post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        return try {
+            http.newCall(request).await { readSolverAnswer(host, it.code, it.body.string()) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Whatever went wrong, the engine must be told: it keeps the request waiting otherwise.
-            println("hless: solve.failed host=$host: ${e.javaClass.simpleName}")
-            SolveOutcome.Unavailable
+            SolverAnswer.Failed("solver unreachable or timed out: ${e.javaClass.simpleName}", refused = false)
         }
-        if (solved is SolveOutcome.Solved) {
-            cooldown.solved(host)
-            BlockedHosts.unblock(host)
-            return solved
-        } else if (solved == SolveOutcome.Refused || System.currentTimeMillis() - askedAt >= timeoutMs) {
-            // No answer within the time limit counts as well: the solver got stuck on this site.
-            // The providers of this site are left alone for as long: see BlockedHosts.
-            BlockedHosts.block(host, cooldown.failed(host))
-            answer(task, GIVE_UP_COOKIE)
-        } else {
-            // The solver could not be reached at all (a name that does not resolve, a stopped
-            // container). The engine keeps the challenged request waiting for a minute and a half
-            // and holds one of its few search places meanwhile, so the providers of that site are
-            // left alone for a short while instead of being asked again at once.
-            BlockedHosts.block(host, minOf(cooldownMs, 120_000L))
-            answer(task, GIVE_UP_COOKIE)
-        }
-        return null
     }
 
     /**
-     * Lets the engine go on with these cookies. [GIVE_UP_COOKIE] makes it stop waiting: it only
-     * takes cookies, retries the request with these, finds the challenge still there, and refuses to park that site again for ten minutes, so the
-     * provider fails at once instead of after 90 seconds.
+     * Lets the engine go on with these cookies; false when it does not take them. It takes nothing
+     * but cookies, so [GIVE_UP_COOKIE] is how it stops waiting: it retries the request, finds the
+     * challenge still there, and parks nothing from that site for ten minutes. The provider then
+     * fails at once instead of after 90 seconds.
      */
-    private suspend fun answer(task: SolvePendingDto, cookies: String, agent: String? = null) {
-        try {
-            client.completeSolve(task.taskId, task.targetUrl, cookies, agent)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // the task may have expired already; nothing to release then
-        }
-    }
-
-    private sealed interface SolveOutcome {
-        class Solved(val cookies: String, val agent: String?) : SolveOutcome
-        object Refused : SolveOutcome
-        object Unavailable : SolveOutcome
-    }
-
-    private suspend fun requestSolution(task: SolvePendingDto, host: String, body: String): SolveOutcome {
-        val response = try {
-            http.newCall(
-                Request.Builder().url("$solverUrl/v1").post(body.toRequestBody(JSON_MEDIA_TYPE)).build(),
-            ).execute()
-        } catch (e: Exception) {
-            println("hless: solve.failed host=$host solver unreachable or timed out: ${e.javaClass.simpleName}")
-            return SolveOutcome.Unavailable
-        }
-        val text = response.use { it.body?.string().orEmpty() to it.code }
-        val answer = when (val parsed = readSolverAnswer(host, text.first)) {
-            is SolverAnswer.Unreadable -> {
-                println("hless: solve.failed host=$host bad solver response (HTTP ${text.second})")
-                return SolveOutcome.Unavailable
-            }
-            is SolverAnswer.Refused -> {
-                println("hless: solve.failed host=$host ${parsed.why}")
-                return SolveOutcome.Refused
-            }
-            is SolverAnswer.Solved -> parsed
-        }
-        val cookieHeader = answer.cookieHeader
-        val solvedAgent = answer.userAgent
-        if (task.userAgent != null && solvedAgent != null && solvedAgent != task.userAgent) {
-            println("hless: solve.own_browser host=$host the solver presented its own browser; requests to this site present it too")
-        }
-        return try {
-            client.completeSolve(task.taskId, task.targetUrl, cookieHeader, solvedAgent)
-            println("hless: solve.completed host=$host")
-            SolveOutcome.Solved(cookieHeader, solvedAgent)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            println("hless: solve.failed host=$host callback: ${e.javaClass.simpleName}")
-            SolveOutcome.Unavailable
-        }
+    private suspend fun answer(task: SolvePendingDto, cookies: String, agent: String? = null): Boolean = try {
+        client.completeSolve(task.taskId, task.targetUrl, cookies, agent)
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        false // it may have stopped waiting already
     }
 
     companion object {
@@ -327,6 +282,7 @@ class SolverLoop(
         private const val MAX_SITES = 200
         private const val IDLE_POLL_MS = 750L
         private const val SOLVING_HOLD_MS = 120_000L
+        private const val SOLVER_DOWN_MS = 120_000L
         private const val GIVE_UP_COOKIE = "hless-giveup=1"
     }
 }

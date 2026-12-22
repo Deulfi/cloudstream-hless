@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -11,7 +12,6 @@ class EngineSandboxTest {
 
     private val host = SandboxHost(
         bwrap = "/usr/bin/bwrap",
-        bwrapVersion = 0 to 9,
         javaBin = "/opt/java/openjdk/bin/java",
         javaHome = "/opt/java/openjdk",
         classpath = listOf("/app/daemon.jar"),
@@ -50,19 +50,11 @@ class EngineSandboxTest {
         // The network stays shared (PublicEgress still applies); never all namespaces at once.
         assertFalse("--unshare-net" in args)
         assertFalse("--unshare-all" in args)
+        assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(disableUserns = false)))
         val groups = mounts(args)
         assertTrue(listOf("--proc", "/proc") in groups)
         assertTrue(listOf("--tmpfs", "/tmp") in groups)
         assertTrue(listOf("--dev", "/dev") in groups)
-    }
-
-    @Test
-    fun `an old bubblewrap does without --disable-userns`() {
-        assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 0 to 6)))
-        assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = null)))
-        assertTrue("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 1 to 0)))
-        // A read-only /proc/sys (Proxmox LXC) refuses it: the sandbox goes on without it.
-        assertFalse("--disable-userns" in EngineSandbox.bwrapArgs(host.copy(bwrapVersion = 1 to 0, disableUserns = false)))
     }
 
     @Test
@@ -105,15 +97,12 @@ class EngineSandboxTest {
         assertTrue("-Dhless.publicEgress=true" in args)
         assertTrue("-Dhless.publicEgress=false" in EngineSandbox.javaArgs(host.copy(publicEgress = false), 17171))
         assertEquals("/app/daemon.jar", args[args.indexOf("-cp") + 1])
-        // No token on the command line: it goes over stdin.
-        assertEquals(1, args.count { it == "17171" })
     }
 
     @Test
     fun `the engine's environment is built from scratch`() {
         val env = EngineSandbox.environment(host)
         assertEquals(setOf("HOME", "PATH", "LANG", "TMPDIR"), env.keys)
-        assertTrue(env.keys.none { it.startsWith("HLESS_") })
         assertEquals("/data", env["HOME"])
     }
 
@@ -124,47 +113,42 @@ class EngineSandboxTest {
             "-XX:TieredStopAtLevel=1", "-Xms16m", "-Xmx512m", "-XX:+UseSerialGC",
             "-XX:ActiveProcessorCount=4", "-Dsun.net.inetaddr.ttl=600", "-Djava.awt.headless=true",
             "-Dcs.cloudstream.home=/data", "-Dhless.engine.heapMb=320", "-agentlib:jdwp=transport=dt_socket",
-            "-javaagent:/x.jar", "--add-modules", "jdk.net",
+            "-javaagent:/x.jar",
         )
         assertEquals(
             listOf(
                 "--add-modules=jdk.incubator.foreign", "--enable-native-access=ALL-UNNAMED",
                 "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-Dsun.net.inetaddr.ttl=600",
-                "--add-modules", "jdk.net",
             ),
             EngineSandbox.inheritedJvmOptions(parent),
         )
     }
 
     @Test
-    fun `auto on a shared server falls back with a warning, on refuses, off stays quiet`() {
-        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.AUTO, true, null))
-        assertEquals(EngineSandbox.Choice.Sandbox, EngineSandbox.choose(SandboxMode.ON, false, null))
-        val fallback = assertIs<EngineSandbox.Choice.InProcess>(EngineSandbox.choose(SandboxMode.AUTO, true, "bwrap: No permissions"))
-        assertTrue(fallback.warning!!.contains("bwrap: No permissions"))
-        assertTrue(fallback.warning!!.contains("HLESS_SANDBOX=off"))
-        val refused = assertIs<EngineSandbox.Choice.Refuse>(EngineSandbox.choose(SandboxMode.ON, false, "not Linux"))
-        assertTrue(refused.reason.contains("not Linux"))
-        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.OFF, true, "anything"))
+    fun `auto on a shared server falls back with a warning, on refuses`() {
+        assertEquals(EngineSandbox.Choice.Sandbox(host), EngineSandbox.choose(SandboxMode.AUTO, shared = true) { host })
+        assertEquals(EngineSandbox.Choice.Sandbox(host), EngineSandbox.choose(SandboxMode.ON, shared = false) { host })
+        val broken = { throw SandboxUnavailable("bwrap: No permissions") }
+        val warning = assertNotNull(assertIs<EngineSandbox.Choice.InProcess>(EngineSandbox.choose(SandboxMode.AUTO, shared = true, broken)).warning)
+        assertTrue("bwrap: No permissions" in warning)
+        assertTrue("HLESS_SANDBOX=off" in warning)
+        val refused = assertIs<EngineSandbox.Choice.Refuse>(EngineSandbox.choose(SandboxMode.ON, shared = false, broken))
+        assertTrue("bwrap: No permissions" in refused.reason)
     }
 
     @Test
-    fun `auto on a personal server runs in-process without a warning or a trial`() {
-        assertFalse(EngineSandbox.wanted(SandboxMode.AUTO, shared = false))
-        assertTrue(EngineSandbox.wanted(SandboxMode.AUTO, shared = true))
-        assertTrue(EngineSandbox.wanted(SandboxMode.ON, shared = false))
-        assertFalse(EngineSandbox.wanted(SandboxMode.OFF, shared = true))
-        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.AUTO, false, null))
+    fun `off, and auto on a personal server, run in-process without a warning or a trial`() {
+        val notAsked = { error("looked for a sandbox") }
+        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.OFF, shared = true, notAsked))
+        assertEquals(EngineSandbox.Choice.InProcess(null), EngineSandbox.choose(SandboxMode.AUTO, shared = false, notAsked))
     }
 
     @Test
-    fun `settings, versions and heap parse`() {
+    fun `mode and heap parse`() {
         assertEquals(SandboxMode.ON, SandboxMode.parse(" True "))
         assertEquals(SandboxMode.OFF, SandboxMode.parse("no"))
         assertEquals(SandboxMode.AUTO, SandboxMode.parse("AUTO"))
         assertNull(SandboxMode.parse("maybe"))
-        assertEquals(0 to 9, EngineSandbox.parseVersion("bubblewrap 0.9.0\n"))
-        assertNull(EngineSandbox.parseVersion("bwrap: unknown option"))
         assertEquals(300, EngineSandbox.engineHeapMb("300", 1L shl 30))
         assertEquals(1024, EngineSandbox.engineHeapMb(null, 1L shl 30))
         assertEquals(1024, EngineSandbox.engineHeapMb("junk", 1L shl 30))

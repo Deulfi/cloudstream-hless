@@ -11,7 +11,7 @@ data class ProviderResult(
     val subtitles: List<SubtitleDto>,
 )
 
-/** What one request shows, and what was left out and why (5c). */
+/** What one request shows, and what was left out and why. */
 class Rendered(val streams: List<StremioStream>, val links: Int, val dropped: Map<DropReason, Int>)
 
 /** The runtime used for bitrates: the median of the VOD media playlists seen for the title, else TMDB's. */
@@ -27,7 +27,7 @@ internal fun runtimeSeconds(results: List<ProviderResult>, fallbackMinutes: Int?
 /**
  * Turns the probed links of all providers into the list one request shows:
  * fold variants into masters, map each link, rank. Pure, so every request can
- * use its own [settings] on the same cached results (6a).
+ * use its own [settings] on the same cached results.
  */
 fun renderStreams(
     results: List<ProviderResult>,

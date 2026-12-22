@@ -2,30 +2,23 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.SearchResultDto
-
-private val defaultCache = MatchCache(HlessStores.matchStore)
+import java.util.Locale
 
 /** After a failed search that took this long, the second name is not tried: the site is blocked or down. */
 private const val SLOW_SEARCH_MS = 3_000L
 
+/** The limit for one search or one details page. */
+private const val CALL_TIMEOUT_MS = 20_000L
+
 private const val NO_DATA = "provider_no_data"
 
+/** What a search came to. Without an [entry], [wholeSeries] says whether that goes for all its episodes. */
+private class SearchAnswer(val entry: EntryMatch?, val wholeSeries: Boolean = false)
+
 /**
- * Resolves the /links data string for one (provider, title), 2d step 3:
- * search (at most the first two names) -> pickMatch -> cache -> details ->
- * movieData or episode.data.
- *
- * For a Kitsu id (3d) the wanted types come from [wantedKitsuTypes], the
- * cache key is `kitsu:<id>`, and the details pick is
- * [pickAnimeEpisode] (or the only episode, when the provider models films
- * as one episode).
- *
- * A film whose details page gives another year is a miss, too.
- *
- * A series that the site does not list at all is remembered for every episode.
- *
- * Failed searches are not stored as misses; a details 404 / provider_no_data
- * forgets the cached url.
+ * Finds a title at one provider and returns what its `/links` takes, or null when the provider does
+ * not have it. The address of the title's page is remembered, and so is that there is none, but not
+ * a failed search.
  */
 suspend fun resolveData(
     client: EngineClient,
@@ -33,147 +26,100 @@ suspend fun resolveData(
     type: String,
     id: StremioId,
     info: TitleInfo,
-    timeoutMs: Long,
-    cache: MatchCache = defaultCache,
+    cache: MatchCache,
     /** Told once how the search came out, for the provider statistics. */
     onOutcome: (SearchOutcome) -> Unit = {},
 ): String? {
-    val key = id.imdb ?: id.kitsu?.let { "kitsu:$it" } ?: return null
-    val kitsu = id.kitsu != null
-    // Providers list a series as one entry, one per season ("Fallout - Staffel 1") or one per
-    // episode ("Fallout S01E04"); those two are remembered per season and per episode.
-    val season = id.season
-    val episode = id.episode
-    val perEntry = !kitsu && type == "series" && season != null && episode != null
-    val seasonKey = "$key:S$season"
-    val episodeKey = "$key:S${season}E$episode"
-    var kind = EntryKind.SERIES
-    var matchName: String? = null
-    // Misses for the whole series are written only by a search that was sure (see below), so they last longer.
-    var cached: MatchCache.Entry =
-        if (perEntry) cache.lookup(key, providerId, MatchCache.SERIES_MISS_TTL) else cache.lookup(key, providerId)
-    if (perEntry) {
-        // A known page of the season or episode counts for more than a series-wide miss.
-        if (cached !is MatchCache.Entry.Hit) {
-            val s1 = cache.lookup(seasonKey, providerId)
-            if (s1 is MatchCache.Entry.Hit) { cached = s1; kind = EntryKind.SEASON }
-        }
-        if (cached !is MatchCache.Entry.Hit) {
-            val e1 = cache.lookup(episodeKey, providerId)
-            if (e1 is MatchCache.Entry.Hit) { cached = e1; kind = EntryKind.EPISODE }
-            else if (cached is MatchCache.Entry.Absent) cached = e1
-        }
+    fun key(kind: EntryKind) = when (kind) {
+        EntryKind.SERIES -> id.title
+        EntryKind.SEASON -> "${id.title}:S${id.season}"
+        EntryKind.EPISODE -> "${id.title}:S${id.season}E${id.episode}"
     }
-    val url: String? = when (val hit = cached) {
-        is MatchCache.Entry.Absent -> {
-            val searchStarted = System.nanoTime()
-            var match: SearchResultDto? = null
-            var sawEpisodes = false
-            var sawTitle = false
-            var failure: ProviderSearchException? = null
-            /** Null when the search failed. */
-            suspend fun search(query: String): List<SearchResultDto>? = try {
-                client.search(providerId, query, timeoutMs)
-            } catch (e: ProviderSearchException) {
-                // Some extensions fail when there is simply nothing to list, so a quick failure does not end it.
-                if ((System.nanoTime() - searchStarted) / 1_000_000 >= SLOW_SEARCH_MS) throw e
-                // Two names: the failure that says more wins over "no data".
-                if (failure == null || failure?.code == NO_DATA) failure = e
-                null
-            }
-            for (name in info.names.take(2)) {
-                val results = search(name) ?: continue
-                val plain = pickMatch(info, type, results, kitsu, id.episode)
-                if (plain != null) {
-                    match = plain
-                    break
-                }
-                if (perEntry) {
-                    pickSeriesEntry(info, results, season!!, episode!!)?.let {
-                        match = it.result
-                        kind = it.kind
-                    }
-                    if (match != null) break
-                    sawEpisodes = sawEpisodes || listsEpisodes(info, results)
-                    sawTitle = sawTitle || listsParts(info, results)
-                }
-            }
-            if (match == null && perEntry && sawEpisodes) {
-                // The site lists episodes one by one and the list was cut short: ask for this one.
-                val results = search(
-                    // The name is not part of the format string: a "%" in a title would break it.
-                    info.names.first() + String.format(java.util.Locale.ROOT, " S%02dE%02d", season, episode),
-                ).orEmpty()
-                pickSeriesEntry(info, results, season!!, episode!!)?.let {
-                    match = it.result
-                    kind = it.kind
-                }
-            }
-            val storeKey = when {
-                !perEntry -> key
-                // Not one entry of this series, and the search worked: no other episode is there either.
-                match == null && !sawTitle && failure == null -> key
-                match == null -> episodeKey
-                kind == EntryKind.SERIES -> key
-                kind == EntryKind.SEASON -> seasonKey
-                else -> episodeKey
-            }
-            val found = match
-            if (found != null) {
-                cache.store(storeKey, providerId, found.url)
-                matchName = found.name
-                onOutcome(SearchOutcome.HIT)
-                found.url
-            } else {
-                // "No data" is what an extension with no results often says: a miss, though not a sure one.
-                failure?.let { if (it.code != NO_DATA) throw it }
-                cache.store(storeKey, providerId, null)
-                onOutcome(SearchOutcome.MISS)
-                null
-            }
-        }
-        is MatchCache.Entry.Miss -> null
-        is MatchCache.Entry.Hit -> hit.url.also { onOutcome(SearchOutcome.HIT) }
+    val known = if (id.season == null) {
+        listOf(EntryKind.SERIES to cache.lookup(id.title, providerId))
+    } else {
+        listOf(
+            // Only a search that was sure writes a miss for a whole series, so it lasts longer.
+            EntryKind.SERIES to cache.lookup(id.title, providerId, MatchCache.SERIES_MISS_TTL_MS),
+            EntryKind.SEASON to cache.lookup(key(EntryKind.SEASON), providerId),
+            EntryKind.EPISODE to cache.lookup(key(EntryKind.EPISODE), providerId),
+        )
     }
-    if (url == null) return null
+    // A known page of the season or episode counts for more than a miss for the whole series.
+    val cached = known.firstNotNullOfOrNull { (kind, found) -> (found as? MatchCache.Entry.Hit)?.let { EntryMatch(it.url, kind) } }
+    if (cached == null && known.any { (_, found) -> found == MatchCache.Entry.Miss }) return null
+    val entry = cached ?: search(client, providerId, type, id, info).let { answer ->
+        val kind = answer.entry?.kind ?: if (id.season == null || answer.wholeSeries) EntryKind.SERIES else EntryKind.EPISODE
+        cache.store(key(kind), providerId, answer.entry?.url)
+        answer.entry
+    }
+    onOutcome(if (entry != null) SearchOutcome.HIT else SearchOutcome.MISS)
+    if (entry == null) return null
+
     val details = try {
-        client.details(providerId, url, timeoutMs)
+        client.details(providerId, entry.url, CALL_TIMEOUT_MS)
     } catch (e: EngineException) {
-        if (e.status == 404 || e.code == NO_DATA) {
-            cache.forget(
-                when (kind) {
-                    EntryKind.SERIES -> key
-                    EntryKind.SEASON -> seasonKey
-                    EntryKind.EPISODE -> episodeKey
-                },
-                providerId,
-            )
-            return null
-        }
-        throw e
+        if (e.status != 404 && e.code != NO_DATA) throw e
+        cache.forget(key(entry.kind), providerId)
+        return null
     }
     // Many sites give the year only on the title's own page. The rule is pickMatch's: two or
     // more years off is another film (a 2019 talk called "Matrix"). Not for series, where
     // sites often give a season's year.
-    if (type == "movie" && !kitsu && isAnotherYear(details.year, info.year)) {
-        cache.store(key, providerId, null)
+    if (type == "movie" && !id.isKitsu && isAnotherYear(details.year, info.year)) {
+        cache.store(id.title, providerId, null)
         return null
     }
-    return when {
-        kitsu && id.episode == null -> details.movieData
-            ?: details.episodes.singleOrNull()?.data
-        kitsu -> pickAnimeEpisode(details, info.names.firstOrNull() ?: "", matchName, id.episode!!)?.data
-        // Some sites hand a film over as its only episode (Kinoger).
-        type == "movie" -> details.movieData ?: details.episodes.singleOrNull()?.data
-        type == "series" && kind == EntryKind.EPISODE ->
-            details.movieData ?: pickEpisode(details, id.season!!, id.episode!!)?.data
-        type == "series" && kind == EntryKind.SEASON ->
-            pickSeasonEntryEpisode(details, id.season!!, id.episode!!)?.data
-        type == "series" -> pickEpisode(details, id.season!!, id.episode!!)?.data
-        else -> null
-    }
+    return pickData(details, entry, id, info)
 }
 
-/** Both years known and two or more apart. An impossible year (0, or Kellerkino's "19991999") counts as unknown. */
-internal fun isAnotherYear(found: Int?, wanted: Int?): Boolean =
-    found != null && wanted != null && found in 1880..2100 && kotlin.math.abs(found - wanted) >= 2
+/** Searches for at most the first two names. */
+private suspend fun search(
+    client: EngineClient,
+    providerId: String,
+    type: String,
+    id: StremioId,
+    info: TitleInfo,
+): SearchAnswer {
+    val started = System.nanoTime()
+    var failure: ProviderSearchException? = null
+    suspend fun ask(query: String): List<SearchResultDto> = try {
+        client.search(providerId, query, CALL_TIMEOUT_MS)
+    } catch (e: ProviderSearchException) {
+        // Some extensions fail when there is simply nothing to list, so a quick failure does not end it.
+        if ((System.nanoTime() - started) / 1_000_000 >= SLOW_SEARCH_MS) throw e
+        // Two names: the failure that says more wins over "no data".
+        if (failure == null || failure?.code == NO_DATA) failure = e
+        emptyList()
+    }
+    fun part(results: List<SearchResultDto>): EntryMatch? =
+        if (id.season == null || id.episode == null) null else pickSeriesEntry(info, results, id.season, id.episode)
+
+    val wanted = if (id.isKitsu) wantedKitsuTypes(id.episode) else wantedTypes(type)
+    val seen = mutableListOf<SearchResultDto>()
+    for (name in info.names.take(2)) {
+        val results = ask(name)
+        val match = pickMatch(info, wanted, results)?.let { EntryMatch(it.url, EntryKind.SERIES, it.name) } ?: part(results)
+        if (match != null) return SearchAnswer(match)
+        seen += results
+    }
+    if (id.season != null && listsEpisodes(info, seen)) {
+        // The site lists episodes one by one and the list was cut short: ask for this one.
+        // The name is not part of the format string: a "%" in a title would break it.
+        val name = info.names.first() + String.format(Locale.ROOT, " S%02dE%02d", id.season, id.episode)
+        part(ask(name))?.let { return SearchAnswer(it) }
+    }
+    // "No data" is what an extension with no results often says: a miss, though not a sure one.
+    failure?.let { if (it.code != NO_DATA) throw it }
+    // Not one entry of this series, and the search worked: no other episode is there either.
+    return SearchAnswer(null, wholeSeries = failure == null && !listsParts(info, seen))
+}
+
+private fun pickData(details: DetailsDto, entry: EntryMatch, id: StremioId, info: TitleInfo): String? = when {
+    // Some sites hand a film over as its only episode (Kinoger).
+    id.episode == null -> details.movieData ?: details.episodes.singleOrNull()?.data
+    id.season == null -> pickAnimeEpisode(details, info.names.first(), entry.name, id.episode)?.data
+    entry.kind == EntryKind.SERIES -> pickEpisode(details, id.season, id.episode)?.data
+    entry.kind == EntryKind.SEASON -> pickSeasonEntryEpisode(details, id.season, id.episode)?.data
+    else -> details.movieData ?: pickEpisode(details, id.season, id.episode)?.data
+}

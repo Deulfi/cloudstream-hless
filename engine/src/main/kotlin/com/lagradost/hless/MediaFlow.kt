@@ -10,10 +10,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * The MediaFlow proxy (2e): wraps engine links in MediaFlow proxy URLs and
- * keeps the (cold-starting) service awake.
- */
+/** The MediaFlow proxy: turns engine links into MediaFlow URLs, and wakes the server's one, which may sleep when unused. */
 object MediaFlow {
     private val client = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -53,28 +50,21 @@ object MediaFlow {
     }
 
     /**
-     * GETs `<mediaflowUrl>/health` until it answers 200 (5 s timeout per try,
-     * 1 s apart, at most 30 tries), ignoring all errors. Skipped when a wake
-     * succeeded less than 60 s ago or one is already running.
+     * Asks the server's MediaFlow for `/health` until it answers 200, at most 30 times. Skipped
+     * when there is none, when it answered less than 60 s ago, or while another wake is running.
      */
     fun wake(scope: CoroutineScope) {
-        val url = Config.mediaflowUrl ?: return
-        if (System.currentTimeMillis() - lastWakeOkAt < 60_000) return
+        if (!configured() || System.currentTimeMillis() - lastWakeOkAt < 60_000) return
         if (!wakeRunning.compareAndSet(false, true)) return
         scope.launch {
             try {
-                repeat(30) { attempt ->
-                    val ok = runCatching {
-                        val response = client.newCall(
-                            Request.Builder().url(url + "/health").build(),
-                        ).execute()
-                        response.use { it.code == 200 }
-                    }.getOrDefault(false)
-                    if (ok) {
+                val health = Request.Builder().url("${Config.mediaflowUrl}/health").build()
+                repeat(30) {
+                    if (runCatching { client.newCall(health).await { it.code == 200 } }.getOrDefault(false)) {
                         lastWakeOkAt = System.currentTimeMillis()
                         return@launch
                     }
-                    if (attempt < 29) delay(1_000)
+                    delay(1_000)
                 }
             } finally {
                 wakeRunning.set(false)

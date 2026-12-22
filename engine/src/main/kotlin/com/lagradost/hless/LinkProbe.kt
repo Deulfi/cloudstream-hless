@@ -5,17 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.security.MessageDigest
 
-/** Learns the facts of one link (5b); null means unknown. Never throws except for cancellation. */
+/** Learns the facts of one link; null means unknown. Never throws except for cancellation. */
 interface Prober {
     suspend fun probe(link: StreamLinkDto): LinkFacts?
-}
-
-/** A prober that never learns anything; for tests and for switching probing off. */
-object NoProbe : Prober {
-    override suspend fun probe(link: StreamLinkDto): LinkFacts? = null
 }
 
 /**
@@ -26,26 +19,24 @@ object NoProbe : Prober {
  * short-lived. Facts live 10 minutes, a failed probe 1 minute.
  */
 class LinkProbe(
-    private val http: ProbeHttp = SafeFetch(),
+    private val http: ProbeHttp,
     private val clock: () -> Long = System::currentTimeMillis,
-    private val factsTtlMs: Long = 10 * 60_000L,
-    private val missTtlMs: Long = 60_000L,
     private val maxEntries: Int = 500,
-    concurrency: Int = 16,
     private val timeoutMs: Long = 3_000L,
 ) : Prober {
+    private data class Key(val type: String, val url: String, val headers: Map<String, String>)
     private class Entry(val facts: LinkFacts?, val at: Long)
 
-    private val semaphore = Semaphore(concurrency)
-    private val cache = object : LinkedHashMap<String, Entry>(64, 0.75f, false) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>): Boolean = size > maxEntries
+    private val semaphore = Semaphore(16)
+    private val cache = object : LinkedHashMap<Key, Entry>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>): Boolean = size > maxEntries
     }
 
     override suspend fun probe(link: StreamLinkDto): LinkFacts? {
         if (link.type != "M3U8" && link.type != "VIDEO") return null
-        val key = keyOf(link)
+        val key = Key(link.type, link.url, link.headers)
         synchronized(cache) { cache[key] }?.let { entry ->
-            val ttl = if (entry.facts != null) factsTtlMs else missTtlMs
+            val ttl = if (entry.facts != null) FACTS_TTL_MS else MISS_TTL_MS
             if (clock() - entry.at < ttl) return entry.facts
         }
         val facts = try {
@@ -66,37 +57,24 @@ class LinkProbe(
             return parseHls(String(response.body, Charsets.UTF_8)) ?: unusable(link, "not a playlist")
         }
         val head = http.fetch("HEAD", link.url, link.headers, 0)
-        var size = head?.let { parseFileHeaders(it.status, it.headers["content-length"], it.headers["content-range"]) }
-        if (size == null) {
-            val ranged = http.fetch("GET", link.url, link.headers, 1, range = "bytes=0-0")
-            size = ranged?.let { parseFileHeaders(it.status, it.headers["content-length"], it.headers["content-range"]) }
-            if (size == null) return unusable(link, "no size (HEAD ${head?.status}, range ${ranged?.status})")
-        }
-        return LinkFacts(Kind.FILE, sizeBytes = size)
+        head?.fileSize()?.let { return LinkFacts(Kind.FILE, sizeBytes = it) }
+        val ranged = http.fetch("GET", link.url, link.headers, 1, range = "bytes=0-0")
+        ranged?.fileSize()?.let { return LinkFacts(Kind.FILE, sizeBytes = it) }
+        return unusable(link, "no size (HEAD ${head?.status}, range ${ranged?.status})")
     }
+
+    private fun ProbeResponse.fileSize() = parseFileHeaders(status, headers["content-length"], headers["content-range"])
 
     /** Says once in a while which host gave nothing usable and why; host and status only, never the URL. */
     private fun unusable(link: StreamLinkDto, why: String): LinkFacts? {
-        val host = link.url.toHttpUrlOrNull()?.host ?: "?"
+        val host = hostOf(link.url)
         RateLimitedLog.log("probe-unusable:$host", "hless: probe found nothing host=$host: $why")
         return null
     }
 
-    private fun keyOf(link: StreamLinkDto): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(link.type.toByteArray())
-        digest.update(0)
-        digest.update(link.url.toByteArray())
-        for ((name, value) in link.headers.toSortedMap(String.CASE_INSENSITIVE_ORDER)) {
-            digest.update(0)
-            digest.update(name.lowercase().toByteArray())
-            digest.update(0)
-            digest.update(value.toByteArray())
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
     private companion object {
         const val PLAYLIST_LIMIT = 512 * 1024
+        const val FACTS_TTL_MS = 10 * 60_000L
+        const val MISS_TTL_MS = 60_000L
     }
 }

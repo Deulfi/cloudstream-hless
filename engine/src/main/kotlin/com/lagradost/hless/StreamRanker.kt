@@ -1,8 +1,8 @@
 package com.lagradost.hless
 
-import java.util.Locale
+import java.util.EnumMap
 
-/** Why a link did not end up in the list; counted, never shown (5c). */
+/** Why a link did not end up in the list; counted, never shown. */
 enum class DropReason {
     TORRENT, NOT_HTTP, SPLIT_AUDIO, DRM_NO_MEDIAFLOW, HOSTER_OFF, BELOW_MIN_QUALITY, ABOVE_MAX_QUALITY, DUPLICATE, OVER_CAP,
 }
@@ -21,22 +21,10 @@ data class Candidate(
     val sizeBytes: Long? = null,
 )
 
-/** The primary order of the list (6a); the provider-first list always wins before it. */
-enum class SortMode {
-    LANG, QUALITY, PROVIDER, SIZE;
+/** The primary order of the list; the provider-first list always wins before it. */
+enum class SortMode { LANG, QUALITY, PROVIDER, SIZE }
 
-    companion object {
-        fun parse(value: String?): SortMode? = when (value?.trim()?.lowercase(Locale.ROOT)) {
-            "lang" -> LANG
-            "quality" -> QUALITY
-            "provider" -> PROVIDER
-            "size" -> SIZE
-            else -> null
-        }
-    }
-}
-
-/** The ordering settings, one constructor so tests can build them. */
+/** Which providers are asked, and which of their streams are listed in what order. */
 data class RankSettings(
     val langs: List<String> = emptyList(),
     /** Hide streams whose highest known height is below this. 0 = off. Unknown heights are kept. */
@@ -59,25 +47,19 @@ data class RankSettings(
 
 class RankResult(val streams: List<StremioStream>, val dropped: Map<DropReason, Int>)
 
-/** Whether a provider is asked at all (2e step 4, before any engine call). */
+/** Whether a provider is asked at all (before any engine call). */
 fun askProvider(name: String, settings: RankSettings): Boolean {
-    val lower = name.lowercase()
-    if (settings.providersDeny.any { it.lowercase() == lower }) return false
-    if (settings.providersAllow.isNotEmpty() &&
-        settings.providersAllow.none { it.lowercase() == lower }
-    ) {
-        return false
-    }
-    return true
+    fun List<String>.hasName() = any { it.equals(name, ignoreCase = true) }
+    return !settings.providersDeny.hasName() && (settings.providersAllow.isEmpty() || settings.providersAllow.hasName())
 }
 
 /**
- * 2g: drop by minimum and maximum height, sort, dedupe by URL (keep the best-ranked),
- * cap per provider while walking the sorted list, cut at maxStreams.
- * Unknown heights sort after known ones and are never filtered out.
+ * Filters by height, sorts, keeps only the best-ranked copy of a URL, and cuts at the
+ * limits per provider and in all. Unknown heights sort after known ones and are never
+ * filtered out.
  */
 fun rank(candidates: List<Candidate>, settings: RankSettings): RankResult {
-    val dropped = java.util.EnumMap<DropReason, Int>(DropReason::class.java)
+    val dropped = EnumMap<DropReason, Int>(DropReason::class.java)
     fun drop(reason: DropReason) {
         dropped.merge(reason, 1, Int::plus)
     }

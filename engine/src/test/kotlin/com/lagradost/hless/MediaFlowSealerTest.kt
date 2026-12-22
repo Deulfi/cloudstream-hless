@@ -2,7 +2,9 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.ClearKeyDto
 import com.lagradost.macos.models.StreamLinkDto
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -48,6 +50,13 @@ class MediaFlowSealerTest {
         sealer.sealAll(listOf(stream(plain)))
         sealer.sealAll(listOf(stream(plain)))
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun `a MediaFlow that never answers does not hold the list up for ever`() = runTest {
+        val sealer = MediaFlowSealer(base, "pw", shared = false, post = { _, _ -> awaitCancellation() })
+        val plain = stream(MediaFlow.wrap(base, "pw", link("https://cdn.example/a.mp4")))
+        assertEquals(listOf(plain), sealer.sealAll(listOf(plain)))
     }
 
     @Test

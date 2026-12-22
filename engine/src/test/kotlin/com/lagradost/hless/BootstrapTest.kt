@@ -1,21 +1,12 @@
 package com.lagradost.hless
 
-import com.lagradost.macos.models.DetailsDto
-import com.lagradost.macos.models.HealthDto
-import com.lagradost.macos.models.HomePageDto
-import com.lagradost.macos.models.LinksResponseDto
-import com.lagradost.macos.models.PluginDto
-import com.lagradost.macos.models.ProviderInfoDto
 import com.lagradost.macos.models.RepoPluginDto
 import com.lagradost.macos.models.RepositoryDto
-import com.lagradost.macos.models.SearchResultDto
-import com.lagradost.macos.models.SolvePendingDto
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
-import kotlinx.coroutines.runBlocking
+
 class BootstrapTest {
     private fun plugin(internalName: String, installed: Boolean = false) =
         RepoPluginDto(
@@ -48,43 +39,22 @@ class BootstrapTest {
         private val fail: EngineException? = null,
         /** The address the engine stores a repository under, when it is not the one given. */
         private val resolvesTo: String? = null,
-    ) : EngineClient {
+        private val autoUpdateFails: Boolean = false,
+    ) : EngineClient by unusedEngine {
         val calls = mutableListOf<String>()
-        var consented = false
         var installedFrom: String? = null
 
-        override suspend fun health(): HealthDto = HealthDto(uptimeMs = 0, providersLoaded = 0)
-        override suspend fun awaitReady(timeoutMs: Long) {}
-        override suspend fun providers(timeoutMs: Long): List<ProviderInfoDto> = emptyList()
-        override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> = emptyList()
-        override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
-            DetailsDto(provider = "p", url = url, name = "n", type = "movie")
-        override suspend fun home(providerId: String, page: Int, timeoutMs: Long) =
-            HomePageDto(provider = "p", page = page)
-        override suspend fun links(providerId: String, data: String, budgetMs: Long) =
-            LinksResponseDto(provider = "p")
-        override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
-        override suspend fun syncRepo(url: String, installAll: Boolean, timeoutMs: Long) =
-            RepositoryDto(name = "r", url = resolvesTo ?: url, status = "ok")
-        override suspend fun consent(url: String, timeoutMs: Long) {
+        override suspend fun syncRepo(url: String) = RepositoryDto(name = "r", url = resolvesTo ?: url, status = "ok")
+        override suspend fun consent(url: String) {
             calls += "consent"
-            consented = true
         }
-        override suspend fun repoPlugins(url: String, timeoutMs: Long) = if (url == (resolvesTo ?: url)) catalog else emptyList()
-        override suspend fun install(repoUrl: String, internalName: String, timeoutMs: Long): PluginDto {
+        override suspend fun repoPlugins(url: String) = if (url == (resolvesTo ?: url)) catalog else emptyList()
+        override suspend fun install(repoUrl: String, internalName: String) {
             calls += "install:$internalName"
             installedFrom = repoUrl
             fail?.let { throw it }
-            if (consentFirst && !consented) throw EngineException(403, "consent_required", "consent first")
-            return PluginDto(id = internalName, name = internalName, internalName = internalName)
+            if (consentFirst && "consent" !in calls) throw EngineException(403, "consent_required", "consent first")
         }
-        override suspend fun plugins(timeoutMs: Long): List<PluginDto> = emptyList()
-
-        override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
-
-        override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
-
-        var autoUpdateFails = false
         override suspend fun setAutoUpdate(enabled: Boolean) {
             calls += "autoUpdate:$enabled"
             if (autoUpdateFails) throw EngineException(500, null, "boom")
@@ -107,7 +77,7 @@ class BootstrapTest {
 
     @Test
     fun `bootstrap goes on when turning updates on fails`() = runBlocking {
-        val client = FakeClient().also { it.autoUpdateFails = true }
+        val client = FakeClient(autoUpdateFails = true)
         bootstrap(client, autoUpdate = true)   // must not throw
         assertEquals(listOf("autoUpdate:true"), client.calls)
     }
@@ -125,13 +95,12 @@ class BootstrapTest {
         val client = FakeClient(consentFirst = true)
         installWithConsent(client, "https://example.org/repo", "a")
         assertEquals(listOf("install:a", "consent", "install:a"), client.calls)
-        assertTrue(client.consented)
     }
 
     @Test
     fun `other install errors do not grant consent`() = runBlocking {
         val client = FakeClient(fail = EngineException(500, "boom", "x"))
         assertFailsWith<EngineException> { installWithConsent(client, "https://example.org/repo", "a") }
-        assertFalse(client.consented)
+        assertEquals(listOf("install:a"), client.calls)
     }
 }

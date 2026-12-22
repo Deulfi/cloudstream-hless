@@ -1,10 +1,7 @@
 package com.lagradost.hless
 
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import java.util.concurrent.TimeUnit
 
 /** How worth asking a provider is, from what it did before. */
@@ -27,45 +24,36 @@ class ProviderStats(
     private val store: JsonFileStore = HlessStores.statsStore,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    data class Counts(val hits: Int, val misses: Int, val fails: Int, val lastHitAt: Long, /** Failures since the last hit. */ val failsSinceHit: Int = 0) {
+    @Serializable
+    data class Counts(
+        val hits: Int = 0,
+        val misses: Int = 0,
+        val fails: Int = 0,
+        @SerialName("lastHit") val lastHitAt: Long = 0,
+        val failsSinceHit: Int = 0,
+    ) {
         val tries: Int get() = hits + misses + fails
     }
 
-    private fun value(key: String): JsonObject? = (store.get(key) as? JsonObject)?.get("value") as? JsonObject
+    @Serializable
+    private class Hoster(val name: String, val seen: Int)
 
-    fun counts(provider: String): Counts {
-        val v = value("p|$provider") ?: return Counts(0, 0, 0, 0)
-        fun n(name: String) = v[name]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-        return Counts(n("hits").toInt(), n("misses").toInt(), n("fails").toInt(), n("lastHit"), n("failsSinceHit").toInt())
-    }
+    fun counts(provider: String): Counts = store.read<Counts>("p|$provider") ?: Counts()
 
     @Synchronized
     fun record(provider: String, outcome: SearchOutcome) {
-        val now = clock()
-        val c = counts(provider)
-        var hits = c.hits
-        var misses = c.misses
-        var fails = c.fails
-        var lastHit = c.lastHitAt
-        var failsSinceHit = c.failsSinceHit
-        when (outcome) {
-            SearchOutcome.HIT -> { hits++; lastHit = now; failsSinceHit = 0 }
-            SearchOutcome.MISS -> misses++
-            SearchOutcome.FAIL -> { fails++; failsSinceHit++ }
+        val old = counts(provider)
+        val new = when (outcome) {
+            SearchOutcome.HIT -> old.copy(hits = old.hits + 1, lastHitAt = clock(), failsSinceHit = 0)
+            SearchOutcome.MISS -> old.copy(misses = old.misses + 1)
+            SearchOutcome.FAIL -> old.copy(fails = old.fails + 1, failsSinceHit = old.failsSinceHit + 1)
         }
         // Recent behaviour counts more than old: halve the counts now and then (hits round up, so a provider is not forgotten).
-        if (hits + misses + fails > HALVE_AT) {
-            hits = (hits + 1) / 2
-            misses /= 2
-            fails /= 2
-        }
-        store.put("p|$provider", buildJsonObject {
-            put("hits", hits)
-            put("misses", misses)
-            put("fails", fails)
-            put("lastHit", lastHit)
-            put("failsSinceHit", failsSinceHit)
-        })
+        store.write(
+            "p|$provider",
+            if (new.tries <= HALVE_AT) new
+            else new.copy(hits = (new.hits + 1) / 2, misses = new.misses / 2, fails = new.fails / 2),
+        )
     }
 
     fun classify(provider: String): Usefulness {
@@ -87,28 +75,22 @@ class ProviderStats(
         val name = source.trim().take(40)
         if (name.isEmpty()) return
         val key = "h|${name.lowercase()}"
-        val existing = value(key)
-        val seen = (existing?.get("seen")?.jsonPrimitive?.content?.toIntOrNull() ?: 0) + 1
+        val old = store.read<Hoster>(key)
         // The spelling seen first is the one shown.
-        val shown = existing?.get("name")?.jsonPrimitive?.content ?: name
-        store.put(key, buildJsonObject {
-            put("name", JsonPrimitive(shown))
-            put("seen", seen)
-        })
+        store.write(key, Hoster(old?.name ?: name, (old?.seen ?: 0) + 1))
     }
 
-    /** The hoster names seen, most seen first. */
-    fun hosters(limit: Int = 60): List<Pair<String, Int>> =
-        store.keys("h|").mapNotNull { key ->
-            val v = value(key) ?: return@mapNotNull null
-            val name = v["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
-            name to (v["seen"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0)
-        }.sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase() }).take(limit)
+    /** The names of up to 60 hosters and how often each was seen, most seen first. */
+    fun hosters(): List<Pair<String, Int>> =
+        store.keys("h|").mapNotNull { store.read<Hoster>(it) }
+            .sortedWith(compareByDescending<Hoster> { it.seen }.thenBy { it.name.lowercase() })
+            .take(60)
+            .map { it.name to it.seen }
 
-    companion object {
-        private val LIKELY_WINDOW_MS = TimeUnit.DAYS.toMillis(30)
-        private const val DORMANT_AFTER = 10
-        private const val FAILING_AFTER = 3
-        private const val HALVE_AT = 200
+    private companion object {
+        val LIKELY_WINDOW_MS = TimeUnit.DAYS.toMillis(30)
+        const val DORMANT_AFTER = 10
+        const val FAILING_AFTER = 3
+        const val HALVE_AT = 200
     }
 }

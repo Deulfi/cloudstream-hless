@@ -1,7 +1,9 @@
 package com.lagradost.hless
 
+import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -46,7 +48,6 @@ class SafeFetchTest {
         assertEquals(1, PublicOnlyDns(public).lookup("x.example").size)
         val privateOnly = Dns { listOf(address("10.0.0.5")) }
         assertFailsWith<UnknownHostException> { PublicOnlyDns(privateOnly).lookup("x.example") }
-        assertEquals(1, PublicOnlyDns(privateOnly, allowPrivate = true).lookup("x.example").size)
     }
 
     @Test
@@ -125,7 +126,7 @@ class SafeFetchTest {
     @Test
     fun `a redirect to another site loses the link's cookie and authorization, one on the same site keeps them`() = runBlocking {
         val seen = mutableMapOf<String, List<String?>>()
-        fun record(path: String, ex: com.sun.net.httpserver.HttpExchange) {
+        fun record(path: String, ex: HttpExchange) {
             seen[path] = listOf("Cookie", "Authorization", "Referer").map { ex.requestHeaders.getFirst(it) }
             ex.sendResponseHeaders(200, 2)
             ex.responseBody.use { it.write("ok".toByteArray()) }
@@ -145,7 +146,7 @@ class SafeFetchTest {
     }
 
     @Test
-    fun `the body is bounded, the headers are lower-cased and the link headers are sent`() = runBlocking {
+    fun `the body is bounded, and the link's headers are sent without its range`() = runBlocking {
         var seenReferer: String? = null
         var seenRange: String? = null
         val base = server { s ->
@@ -153,7 +154,6 @@ class SafeFetchTest {
                 seenReferer = ex.requestHeaders.getFirst("Referer")
                 seenRange = ex.requestHeaders.getFirst("Range")
                 val body = ByteArray(10_000) { 'x'.code.toByte() }
-                ex.responseHeaders.add("X-Thing", "v")
                 ex.sendResponseHeaders(206, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
             }
@@ -162,7 +162,6 @@ class SafeFetchTest {
             SafeFetch(allowPrivate = true).fetch("GET", "$base/big", mapOf("Referer" to "https://site.example/", "Range" to "bytes=9-"), 100, range = "bytes=0-0"),
         )
         assertEquals(100, response.body.size)
-        assertEquals("v", response.headers["x-thing"])
         assertEquals("https://site.example/", seenReferer)
         // The probe's own range replaces any range from the link.
         assertEquals("bytes=0-0", seenRange)
@@ -172,7 +171,7 @@ class SafeFetchTest {
     fun `a time limit ends a request that hangs`() = runBlocking {
         val base = server { s -> s.createContext("/hang") { Thread.sleep(2_500); it.close() } }
         val started = System.nanoTime()
-        assertNull(kotlinx.coroutines.withTimeoutOrNull(300) { SafeFetch(allowPrivate = true).fetch("GET", "$base/hang", emptyMap(), 16) })
+        assertNull(withTimeoutOrNull(300) { SafeFetch(allowPrivate = true).fetch("GET", "$base/hang", emptyMap(), 16) })
         assertTrue((System.nanoTime() - started) / 1_000_000 < 1_500)
     }
 

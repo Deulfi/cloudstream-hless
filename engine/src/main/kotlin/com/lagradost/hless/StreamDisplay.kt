@@ -8,28 +8,17 @@ const val UNKNOWN_QUALITY = 400
 /** Height in pixels, or null when the link does not say. 0, negatives and 400 mean unknown. */
 fun knownHeight(quality: Int): Int? = quality.takeIf { it > 0 && it != UNKNOWN_QUALITY }
 
-/** How a language is shown next to the quality (5a). */
-enum class FlagMode {
-    EMOJI, CODE, NONE;
+/** How a language is shown next to the quality. */
+enum class FlagMode { EMOJI, CODE, NONE }
 
-    companion object {
-        fun parse(value: String?): FlagMode? = when (value?.trim()?.lowercase(Locale.ROOT)) {
-            "emoji" -> EMOJI
-            "code" -> CODE
-            "none" -> NONE
-            else -> null
-        }
-    }
-}
-
-/** The look of a stream entry; one value per request (6a), defaults from the environment. */
+/** The look of a stream entry; one value per request, defaults from the environment. */
 data class DisplaySettings(
     val label: String = "大 Hless",
     val flags: FlagMode = FlagMode.EMOJI,
     val icons: Boolean = true,
 )
 
-/** Everything one stream entry shows (5a). */
+/** Everything one stream entry shows. */
 data class DisplayData(
     val title: String,
     /** Known heights, highest first, distinct; empty when none is known. */

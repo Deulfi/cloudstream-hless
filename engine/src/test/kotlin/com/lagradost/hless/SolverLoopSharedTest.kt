@@ -9,8 +9,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -18,14 +18,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class SolverLoopSharedTest {
-    private val unused = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(EngineClient::class.java)) { _, method, _ ->
-        error("not used: ${method.name}")
-    } as EngineClient
-
     /** Three tasks at once, and [later] ones when those are answered. A null [solverReply]: it hangs up past its own time limit. */
     private fun answers(solverReply: String?, later: List<String> = emptyList(), status: Int = 200): Triple<Map<String, String>, Int, List<String?>> = runBlocking {
         val solves = AtomicInteger()
-        val agents = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val agents = Collections.synchronizedList(mutableListOf<String?>())
         val threads = Executors.newCachedThreadPool()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             executor = threads
@@ -40,7 +36,7 @@ class SolverLoopSharedTest {
         }
         val answered = ConcurrentHashMap<String, String>()
         val ids = listOf("1", "2", "3")
-        val client = object : EngineClient by unused {
+        val client = object : EngineClient by unusedEngine {
             override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> {
                 delay(20)
                 val (open, age) = if (answered.size < ids.size) ids to 50L else later to 0L

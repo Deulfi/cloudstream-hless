@@ -1,17 +1,24 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.CloudDirs
 import java.io.File
+import java.io.IOException
 import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
 
 /** `HLESS_SANDBOX`: run the engine, and with it the extensions, in a bubblewrap child process. */
 enum class SandboxMode {
-    AUTO, ON, OFF;
+    /** On for a shared server only: other people's settings are at stake there, which is worth the second JVM's ~150 MB. */
+    AUTO,
+    ON,
+    OFF;
 
     companion object {
-        fun parse(value: String?): SandboxMode? = when (value?.trim()?.lowercase()) {
+        fun parse(value: String): SandboxMode? = when (value.trim().lowercase()) {
             "auto" -> AUTO
             "on", "true", "1", "yes" -> ON
             "off", "false", "0", "no" -> OFF
@@ -20,14 +27,9 @@ enum class SandboxMode {
     }
 }
 
-/**
- * The facts the sandbox's command line depends on: gathered from the running
- * system by [EngineSandbox.detect], fixed by hand in tests.
- */
+/** What the sandbox's command line depends on: gathered by [EngineSandbox.find], fixed by hand in tests. */
 data class SandboxHost(
     val bwrap: String,
-    /** `bwrap --version` as (major, minor), or null when unknown. */
-    val bwrapVersion: Pair<Int, Int>?,
     val javaBin: String,
     val javaHome: String,
     val classpath: List<String>,
@@ -46,22 +48,24 @@ data class SandboxHost(
     /** False when `HLESS_EXTENSIONS_LAN` lets extensions reach non-public addresses. */
     val publicEgress: Boolean,
     val lang: String,
-    /**
-     * `--disable-userns`: bubblewrap writes `/proc/sys/user/max_user_namespaces`
-     * for it, which a container with a read-only `/proc/sys` (Proxmox LXC) refuses.
-     */
+    /** No new user namespaces inside: they are kernel attack surface the engine never needs. */
     val disableUserns: Boolean = true,
 )
+
+/** The engine cannot be sandboxed on this machine; the message says why. */
+class SandboxUnavailable(reason: String) : Exception(reason)
 
 /**
  * Runs the CloudStream engine as a child JVM inside bubblewrap (docs/linux-sandbox.md):
  * extension code then cannot read the addon's environment (its secrets), its
  * memory, `/data/hless` or anything else on the machine beyond the runtime, the
- * jar and the engine's own data. The engine itself is unchanged; the addon talks
- * to it over the same loopback HTTP API as in-process.
+ * jar and the engine's own data. The addon talks to it over the same loopback
+ * HTTP API as in-process.
  */
 object EngineSandbox {
     const val MAIN_CLASS = "com.lagradost.hless.EngineMainKt"
+    const val PUBLIC_EGRESS_PROPERTY = "hless.publicEgress"
+    private const val ENGINE_HEAP_PROPERTY = "hless.engine.heapMb"
 
     /** Top-level directories that hold programs and libraries (merged-/usr systems have symlinks here). */
     private val ROOT_DIRS = listOf("/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
@@ -79,52 +83,48 @@ object EngineSandbox {
         "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
     )
 
+    /** JVM options the engine shares with the addon (it needs the module flags), by how they start ... */
+    private val SHARED_OPTIONS = listOf("--add-modules=", "--enable-native-access=", "-Xss", "-XX:", "-D")
+
+    /** ... except these, which [javaArgs] sets for the engine or which are the addon's alone. */
+    private val OWN_OPTIONS = listOf(
+        "-XX:ActiveProcessorCount", "-XX:ErrorFile",
+        "-Dhless.", "-Dcs.cloudstream.home", "-Djava.io.tmpdir", "-Djava.awt.headless",
+    )
+
     sealed class Choice {
-        object Sandbox : Choice()
+        data class Sandbox(val host: SandboxHost) : Choice()
         data class InProcess(val warning: String?) : Choice()
         data class Refuse(val reason: String) : Choice()
     }
 
-    /**
-     * Whether to try the sandbox at all. `auto` sandboxes only a shared server
-     * (`HLESS_SHARED`): there other people's settings are at stake, and the second
-     * JVM's ~150 MB is worth it. A personal server sandboxes only with `on`.
-     */
-    fun wanted(mode: SandboxMode, shared: Boolean): Boolean =
-        mode == SandboxMode.ON || (mode == SandboxMode.AUTO && shared)
-
-    /** [failure]: why the sandbox cannot start here, or null when its trial run worked. */
-    fun choose(mode: SandboxMode, shared: Boolean, failure: String?): Choice = when {
-        !wanted(mode, shared) -> Choice.InProcess(null)
-        failure == null -> Choice.Sandbox
-        mode == SandboxMode.ON -> Choice.Refuse("HLESS_SANDBOX=on, but the sandbox cannot start: $failure")
-        else -> Choice.InProcess(
-            "extensions run inside the addon process (no sandbox): $failure. " +
-                "They can read this server's settings and data. Install bubblewrap, or in Docker see " +
-                "docs/linux-sandbox.md; HLESS_SANDBOX=off silences this",
-        )
+    /** Where the engine runs; [find] is asked only when a sandbox is wanted. */
+    fun choose(mode: SandboxMode, shared: Boolean, find: () -> SandboxHost): Choice {
+        if (mode == SandboxMode.OFF || mode == SandboxMode.AUTO && !shared) return Choice.InProcess(null)
+        return try {
+            Choice.Sandbox(find())
+        } catch (e: SandboxUnavailable) {
+            if (mode == SandboxMode.ON) Choice.Refuse("HLESS_SANDBOX=on, but the sandbox cannot start: ${e.message}")
+            else Choice.InProcess(
+                "extensions run inside the addon process (no sandbox): ${e.message}. " +
+                    "They can read this server's settings and data. Install bubblewrap, or in Docker see " +
+                    "docs/linux-sandbox.md; HLESS_SANDBOX=off silences this",
+            )
+        }
     }
-
-    /** The whole command: bubblewrap, then the engine's JVM. */
-    fun command(host: SandboxHost, port: Int): List<String> = bwrapArgs(host) + javaArgs(host, port)
 
     fun bwrapArgs(host: SandboxHost): List<String> = buildList {
         add(host.bwrap)
         addAll(listOf("--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"))
-        // No new user namespaces inside: they are kernel attack surface the engine never needs.
-        val (major, minor) = host.bwrapVersion ?: (0 to 0)
-        if (host.disableUserns && (major > 0 || minor >= 8)) {
-            add("--disable-userns")
-        }
+        if (host.disableUserns) add("--disable-userns")
         // Its own session: no TIOCSTI keystrokes into a terminal hless was started from.
         add("--new-session")
         addAll(listOf("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"))
         addAll(listOf("--ro-bind", "/usr", "/usr"))
         for ((dir, target) in host.rootDirs) {
-            if (target != null) addAll(listOf("--symlink", target, dir)) else addAll(listOf("--ro-bind", dir, dir))
+            addAll(if (target != null) listOf("--symlink", target, dir) else listOf("--ro-bind", dir, dir))
         }
-        for (entry in host.etcEntries) addAll(listOf("--ro-bind", entry, entry))
-        val readOnly = (listOf(host.javaHome) + host.classpath).distinct().filterNot { underUsr(it) }
+        val readOnly = host.etcEntries + (listOf(host.javaHome) + host.classpath).filterNot { it.startsWith("/usr/") }
         for (path in readOnly) addAll(listOf("--ro-bind", path, path))
         addAll(listOf("--bind", host.dataHome, host.dataHome))
         // Mounted after the data root, so it covers the addon's folder inside it.
@@ -151,111 +151,80 @@ object EngineSandbox {
     }
 
     /** The engine's complete environment: none of the addon's (`HLESS_*` secrets included). */
-    fun environment(host: SandboxHost): Map<String, String> = linkedMapOf(
+    fun environment(host: SandboxHost): Map<String, String> = mapOf(
         "HOME" to host.dataHome,
         "PATH" to "/usr/bin:/bin",
         "LANG" to host.lang,
         "TMPDIR" to "/tmp",
     )
 
-    /**
-     * The addon JVM's options the engine should share: module flags (the engine
-     * needs `jdk.incubator.foreign`), `-XX:` tuning and `-D` properties. Not the
-     * heap or processor count (set per engine), not debugger agents, not hless's
-     * own properties, the data root or the temp directory (set by [javaArgs]).
-     */
-    fun inheritedJvmOptions(arguments: List<String>): List<String> {
-        val result = mutableListOf<String>()
-        var index = 0
-        while (index < arguments.size) {
-            val argument = arguments[index]
-            val withValue = argument == "--add-modules" || argument == "--enable-native-access"
-            when {
-                withValue -> { result += argument; arguments.getOrNull(index + 1)?.let { result += it }; index++ }
-                argument.startsWith("--add-modules=") || argument.startsWith("--enable-native-access=") -> result += argument
-                argument.startsWith("-XX:ActiveProcessorCount") || argument.startsWith("-XX:ErrorFile") -> {}
-                argument.startsWith("-XX:") || argument.startsWith("-Xss") -> result += argument
-                argument.startsWith("-D") -> {
-                    val name = argument.removePrefix("-D").substringBefore('=')
-                    if (!name.startsWith("hless.") && name !in OWN_PROPERTIES) result += argument
-                }
-            }
-            index++
-        }
-        return result
-    }
-
-    /** `bubblewrap 0.9.0` → (0, 9). */
-    fun parseVersion(output: String): Pair<Int, Int>? =
-        Regex("""(\d+)\.(\d+)""").find(output)?.let { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
+    /** The options among the addon JVM's [arguments] that the engine's JVM should get too. */
+    fun inheritedJvmOptions(arguments: List<String>): List<String> =
+        arguments.filter { SHARED_OPTIONS.any(it::startsWith) && OWN_OPTIONS.none(it::startsWith) }
 
     /** Engine heap: the launcher's share for it (`-Dhless.engine.heapMb`), else as large as the addon's. */
     fun engineHeapMb(property: String?, addonMaxBytes: Long): Int =
         property?.toIntOrNull()?.takeIf { it >= 64 } ?: (addonMaxBytes / (1024 * 1024)).toInt().coerceAtLeast(160)
 
-    /** Looks at this machine; null with the reason when bubblewrap cannot be used at all. */
-    fun detect(publicEgress: Boolean): Pair<SandboxHost?, String?> {
-        if (!System.getProperty("os.name").orEmpty().startsWith("Linux")) return null to "not Linux"
-        val bwrap = findBwrap() ?: return null to "bubblewrap (bwrap) is not installed"
-        val version = runCatching { run(listOf(bwrap, "--version"), emptyMap(), 5).second }.getOrNull()?.let(::parseVersion)
+    /** The sandbox for this machine, proven by a trial run in it. */
+    fun find(publicEgress: Boolean): SandboxHost {
+        val host = detect(publicEgress)
+        val failure = trial(host) ?: return host
+        // bubblewrap before 0.8 does not know --disable-userns, and a container with a read-only
+        // /proc/sys (Proxmox LXC) refuses it: the sandbox is worth having without it.
+        if ("--disable-userns" !in failure && "max_user_namespaces" !in failure) throw SandboxUnavailable(failure)
+        val without = host.copy(disableUserns = false)
+        trial(without)?.let { throw SandboxUnavailable(it) }
+        return without
+    }
+
+    private fun detect(publicEgress: Boolean): SandboxHost {
+        if (!System.getProperty("os.name").startsWith("Linux")) throw SandboxUnavailable("not Linux")
+        val bwrap = findBwrap() ?: throw SandboxUnavailable("bubblewrap (bwrap) is not installed")
         val javaHome = canonical(System.getProperty("java.home"))
-        val classpath = System.getProperty("java.class.path").split(File.pathSeparator).filter { it.isNotBlank() }.map(::canonical)
-        val dataHome = canonical(com.lagradost.macos.CloudDirs.home.path)
-        val addonData = File(dataHome, "hless").also { it.mkdirs() }.path
-        val rootDirs = linkedMapOf<String, String?>()
-        for (dir in ROOT_DIRS) {
-            val path = Path.of(dir)
-            when {
-                Files.isSymbolicLink(path) -> rootDirs[dir] = Files.readSymbolicLink(path).toString()
-                Files.isDirectory(path) -> rootDirs[dir] = null
-            }
-        }
-        val etc = File("/etc").list().orEmpty()
-            .filter { it in ETC_ALLOWED || it.startsWith("java") }
-            .sorted().map { "/etc/$it" }
-            // A dangling link (resolv.conf before the network is up) would fail the bind.
-            .filter { File(it).exists() }
-        val host = SandboxHost(
+        val dataHome = canonical(CloudDirs.home.path)
+        return SandboxHost(
             bwrap = bwrap,
-            bwrapVersion = version,
-            javaBin = canonical(File(javaHome, "bin/java").path),
+            javaBin = canonical("$javaHome/bin/java"),
             javaHome = javaHome,
-            classpath = classpath,
+            classpath = System.getProperty("java.class.path").split(File.pathSeparator).map(::canonical),
             dataHome = dataHome,
-            addonData = addonData,
-            rootDirs = rootDirs,
-            etcEntries = etc,
+            addonData = File(dataHome, "hless").also { it.mkdirs() }.path,
+            rootDirs = buildMap {
+                for (dir in ROOT_DIRS) {
+                    val path = Path.of(dir)
+                    if (Files.isSymbolicLink(path)) put(dir, Files.readSymbolicLink(path).toString())
+                    else if (Files.isDirectory(path)) put(dir, null)
+                }
+            },
+            etcEntries = File("/etc").list().orEmpty()
+                .filter { it in ETC_ALLOWED || it.startsWith("java") }
+                .sorted().map { "/etc/$it" }
+                // A dangling link (resolv.conf before the network is up) would fail the bind.
+                .filter { File(it).exists() },
             jvmOptions = inheritedJvmOptions(ManagementFactory.getRuntimeMXBean().inputArguments),
             engineHeapMb = engineHeapMb(System.getProperty(ENGINE_HEAP_PROPERTY), Runtime.getRuntime().maxMemory()),
             processors = Runtime.getRuntime().availableProcessors(),
             publicEgress = publicEgress,
-            lang = System.getenv("LANG")?.takeIf { SAFE_LANG.matches(it) } ?: "C.UTF-8",
+            lang = System.getenv("LANG").orEmpty().ifEmpty { "C.UTF-8" },
         )
-        return host to null
     }
 
-    /**
-     * Starts a JVM in exactly the sandbox the engine will get and lets it print
-     * its version: null when that worked, else the reason (bubblewrap's message).
-     */
-    /**
-     * [trial], and when only `--disable-userns` is refused (a read-only
-     * `/proc/sys`), the sandbox without it: the host to use and the failure, if any.
-     */
-    fun settle(host: SandboxHost): Pair<SandboxHost, String?> {
-        val failure = trial(host) ?: return host to null
-        if (!host.disableUserns || !failure.contains("max_user_namespaces")) return host to failure
-        val without = host.copy(disableUserns = false)
-        return without to trial(without)
-    }
-
-    fun trial(host: SandboxHost): String? {
-        val command = bwrapArgs(host) + listOf(host.javaBin, "-Xshare:auto", "-version")
-        val (status, output) = runCatching { run(command, environment(host), 30) }
-            .getOrElse { return "${it.javaClass.simpleName}: ${it.message}" }
-        if (status == 0) return null
-        val line = output.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: "exit status $status"
-        return line.take(200)
+    /** Starts a JVM in exactly this sandbox and lets it print its version: null when that worked, else the reason. */
+    private fun trial(host: SandboxHost): String? {
+        val process = try {
+            sandboxed(host, listOf(host.javaBin, "-version")).redirectErrorStream(true).start()
+        } catch (e: IOException) {
+            return e.message
+        }
+        if (!process.waitFor(30, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            return "timed out after 30 s"
+        }
+        if (process.exitValue() == 0) return null
+        // Read only now: these are a few lines, far less than a pipe holds.
+        val output = process.inputStream.bufferedReader().readLines()
+        return output.lastOrNull { it.isNotBlank() }?.trim()?.take(200) ?: "exit status ${process.exitValue()}"
     }
 
     /**
@@ -264,15 +233,20 @@ object EngineSandbox {
      * exits when it closes, so it cannot outlive hless. Its output joins hless's.
      */
     fun start(host: SandboxHost, port: Int, token: String): Process {
-        val builder = ProcessBuilder(command(host, port))
+        val process = sandboxed(host, javaArgs(host, port))
             .redirectOutput(ProcessBuilder.Redirect.INHERIT)
             .redirectError(ProcessBuilder.Redirect.INHERIT)
-        builder.environment().clear()
-        builder.environment().putAll(environment(host))
-        val process = builder.start()
+            .start()
         process.outputStream.write("$token\n{}\n".toByteArray())
         process.outputStream.flush()
         return process
+    }
+
+    private fun sandboxed(host: SandboxHost, command: List<String>): ProcessBuilder {
+        val builder = ProcessBuilder(bwrapArgs(host) + command)
+        builder.environment().clear()
+        builder.environment().putAll(environment(host))
+        return builder
     }
 
     /**
@@ -281,7 +255,7 @@ object EngineSandbox {
      * stopped by closing its stdin.
      */
     fun supervise(process: Process) {
-        val stopping = java.util.concurrent.atomic.AtomicBoolean(false)
+        val stopping = AtomicBoolean(false)
         Runtime.getRuntime().addShutdownHook(Thread({
             stopping.set(true)
             runCatching { process.outputStream.close() }
@@ -290,40 +264,14 @@ object EngineSandbox {
         process.onExit().thenAccept { exited ->
             if (!stopping.get()) {
                 System.err.println("hless: engine exited with status ${exited.exitValue()}")
-                kotlin.system.exitProcess(1)
+                exitProcess(1)
             }
         }
     }
 
-    const val PUBLIC_EGRESS_PROPERTY = "hless.publicEgress"
-    const val ENGINE_HEAP_PROPERTY = "hless.engine.heapMb"
-    private val OWN_PROPERTIES = setOf("cs.cloudstream.home", "java.io.tmpdir", "java.awt.headless")
-    private val SAFE_LANG = Regex("^[A-Za-z]{1,3}(_[A-Za-z]{2})?(\\.[A-Za-z0-9-]+)?$")
+    private fun canonical(path: String): String = File(path).canonicalPath
 
-    private fun underUsr(path: String) = path == "/usr" || path.startsWith("/usr/")
-
-    private fun canonical(path: String): String = runCatching { File(path).canonicalPath }.getOrDefault(path)
-
-    private fun findBwrap(): String? {
-        val dirs = System.getenv("PATH").orEmpty().split(File.pathSeparator) + listOf("/usr/bin", "/bin", "/usr/local/bin")
-        return dirs.filter { it.isNotBlank() }.map { File(it, "bwrap") }.firstOrNull { it.canExecute() }?.let { canonical(it.path) }
-    }
-
-    /** Runs [command] to completion: (exit status, combined output). */
-    private fun run(command: List<String>, environment: Map<String, String>, timeoutSeconds: Long): Pair<Int, String> {
-        val builder = ProcessBuilder(command).redirectErrorStream(true)
-        builder.environment().clear()
-        builder.environment().putAll(environment)
-        val process = builder.start()
-        process.outputStream.close()
-        val output = StringBuilder()
-        val reader = Thread { runCatching { output.append(process.inputStream.bufferedReader().readText()) } }.apply { start() }
-        if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            reader.join(1_000)
-            return -1 to "timed out after $timeoutSeconds s"
-        }
-        reader.join(1_000)
-        return process.exitValue() to output.toString()
-    }
+    private fun findBwrap(): String? =
+        (System.getenv("PATH").orEmpty().split(File.pathSeparator) + listOf("/usr/bin", "/bin", "/usr/local/bin"))
+            .map { File(it, "bwrap") }.firstOrNull { it.canExecute() }?.canonicalPath
 }

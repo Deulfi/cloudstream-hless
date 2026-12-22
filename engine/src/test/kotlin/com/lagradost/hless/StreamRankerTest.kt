@@ -20,12 +20,6 @@ class StreamRankerTest {
         rank(candidates, settings).streams.map { it.url }
 
     @Test
-    fun `defaults are six per provider and forty in total`() {
-        assertEquals(6, RankSettings().maxPerProvider)
-        assertEquals(40, RankSettings().maxStreams)
-    }
-
-    @Test
     fun `preferred language provider beats other`() {
         val a = candidate("P1", "A", "en", 1080, "https://a")
         val b = candidate("P2", "B", "de", 720, "https://b")

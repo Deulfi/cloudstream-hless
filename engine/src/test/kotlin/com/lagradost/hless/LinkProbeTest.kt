@@ -3,12 +3,14 @@ package com.lagradost.hless
 import com.lagradost.macos.models.StreamLinkDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers.Companion.toHeaders
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class LinkProbeTest {
     private val masterText = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\nx.m3u8\n"
@@ -26,7 +28,7 @@ class LinkProbeTest {
     }
 
     private fun response(status: Int, vararg headers: Pair<String, String>, body: String = "") =
-        ProbeResponse(status, headers.toMap(), body.toByteArray())
+        ProbeResponse(status, headers.toMap().toHeaders(), body.toByteArray())
 
     private fun hls(url: String = "https://c.example/a.m3u8", headers: Map<String, String> = emptyMap()) =
         StreamLinkDto(url = url, name = "n", source = "s", quality = 400, type = "M3U8", headers = headers)
@@ -133,6 +135,6 @@ class LinkProbeTest {
         val http = FakeHttp(pause = 5_000) { response(200, body = masterText) }
         val started = System.currentTimeMillis()
         assertNull(LinkProbe(http, timeoutMs = 200).probe(hls()))
-        assertEquals(true, System.currentTimeMillis() - started < 3_000)
+        assertTrue(System.currentTimeMillis() - started < 3_000)
     }
 }

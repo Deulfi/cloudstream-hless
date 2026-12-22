@@ -37,9 +37,6 @@ sealed interface MapResult {
  * MediaFlow.
  */
 object StreamMapper {
-    /** The default MediaFlow wrapper: the configured proxy URL, or null when unset. */
-    val defaultMediaflow: (StreamLinkDto) -> String? = MediaFlow::wrap
-
     fun map(provider: ProviderRef, item: Item, subtitles: List<SubtitleDto>, ctx: MapContext): MapResult {
         val link = item.link
         if (link.type == "TORRENT" || link.type == "MAGNET") return MapResult.Dropped(DropReason.TORRENT)
@@ -50,18 +47,13 @@ object StreamMapper {
         if (link.drm != null && proxy == null) return MapResult.Dropped(DropReason.DRM_NO_MEDIAFLOW)
 
         val facts = item.facts
-        val master = facts?.takeIf { it.kind == Kind.MASTER }
-        val heights = master?.heights?.takeIf { it.isNotEmpty() } ?: listOfNotNull(knownHeight(link.quality))
-        val runtimeSec = ctx.runtimeSec?.takeIf { it > 0 }
+        val heights = facts?.heights.orEmpty().ifEmpty { listOfNotNull(knownHeight(link.quality)) }
+        val fileBytes = facts?.sizeBytes
+        val fileKbps = if (fileBytes != null && ctx.runtimeSec != null) (fileBytes * 8 / ctx.runtimeSec / 1000).roundToInt() else null
         // A size no video of this length could have (an error page, a redirect's body, a
         // host answering 0) is not the file's: show nothing rather than "0 MB · ~0.0 Mbps".
-        val sizeBytes = facts?.takeIf { it.kind == Kind.FILE }?.sizeBytes
-            ?.takeIf { it >= MIN_FILE_BYTES }
-            ?.takeIf { runtimeSec == null || it * 8.0 / runtimeSec / 1000.0 >= MIN_VIDEO_KBPS }
-        val bitrateKbps = when {
-            sizeBytes != null && runtimeSec != null -> (sizeBytes * 8.0 / runtimeSec / 1000.0).roundToInt()
-            else -> master?.topBandwidthKbps
-        }?.takeIf { it >= MIN_VIDEO_KBPS }
+        val sizeBytes = fileBytes?.takeIf { it >= MIN_FILE_BYTES && (fileKbps == null || fileKbps >= MIN_VIDEO_KBPS) }
+        val bitrateKbps = if (sizeBytes != null) fileKbps else facts?.topBandwidthKbps?.takeIf { it >= MIN_VIDEO_KBPS }
 
         val streamSubtitles = subtitles
             .filter { it.url.startsWith("http://") || it.url.startsWith("https://") }
@@ -81,28 +73,18 @@ object StreamMapper {
         // the same whether or not a probe worked.
         val bingeGroup = "hless|${provider.id}|${link.source}|${knownHeight(link.quality) ?: 0}"
 
-        val url: String
-        val hints: StreamHints
-        if (proxy != null) {
-            url = proxy
-            hints = StreamHints(bingeGroup = bingeGroup, videoSize = sizeBytes)
-        } else if (link.headers.isEmpty() && link.url.startsWith("https://")) {
-            url = link.url
-            hints = StreamHints(bingeGroup = bingeGroup, videoSize = sizeBytes)
-        } else {
-            url = link.url
-            hints = StreamHints(
-                notWebReady = true,
-                bingeGroup = bingeGroup,
-                proxyHeaders = ProxyHeaders(link.headers),
-                videoSize = sizeBytes,
-            )
-        }
+        // Every player takes a plain https link as it is.
+        val direct = proxy != null || link.headers.isEmpty() && link.url.startsWith("https://")
         val stream = StremioStream(
             name = renderName(data, ctx.display),
             description = renderDescription(data, ctx.display),
-            url = url,
-            behaviorHints = hints,
+            url = proxy ?: link.url,
+            behaviorHints = StreamHints(
+                notWebReady = if (direct) null else true,
+                bingeGroup = bingeGroup,
+                proxyHeaders = if (direct) null else ProxyHeaders(link.headers),
+                videoSize = sizeBytes,
+            ),
             subtitles = streamSubtitles.ifEmpty { null },
         )
         return MapResult.Stream(

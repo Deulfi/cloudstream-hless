@@ -5,11 +5,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class ProviderStatsTest {
     private var now = 1_000_000_000L
-    private fun stats(dir: File = File(createTempDirectory("hless-pstats").toString())) =
-        ProviderStats(JsonFileStore(File(dir, "stats.json"), clock = { now }, background = false), clock = { now })
+    private fun stats() = ProviderStats(tempStore { now }, clock = { now })
 
     @Test
     fun `a provider nobody tried is unknown`() {
@@ -55,10 +56,10 @@ class ProviderStatsTest {
         assertEquals(Usefulness.LIKELY, s.classify("A"))
         s.record("A", SearchOutcome.FAIL)
         assertEquals(Usefulness.UNKNOWN, s.classify("A"))
-        assertEquals(true, s.isFailing("A"))
+        assertTrue(s.isFailing("A"))
         s.record("A", SearchOutcome.HIT)
         assertEquals(Usefulness.LIKELY, s.classify("A"))
-        assertEquals(false, s.isFailing("A"))
+        assertFalse(s.isFailing("A"))
     }
 
     @Test
@@ -88,18 +89,18 @@ class ProviderStatsTest {
         s.record("A", SearchOutcome.HIT)
         repeat(250) { s.record("A", SearchOutcome.MISS) }
         val c = s.counts("A")
-        assertEquals(true, c.tries <= 201)
-        assertEquals(true, c.hits >= 1)
+        assertTrue(c.tries <= 201)
+        assertTrue(c.hits >= 1)
         assertEquals(Usefulness.LIKELY, s.classify("A"))
     }
 
     @Test
     fun `providers are counted separately and survive a restart`() {
-        val dir = File(createTempDirectory("hless-pstats").toString())
-        val first = JsonFileStore(File(dir, "stats.json"), clock = { now }, background = false)
-        ProviderStats(first, clock = { now }).record("A", SearchOutcome.HIT)
-        first.close()
-        val again = ProviderStats(JsonFileStore(File(dir, "stats.json"), clock = { now }, background = false), clock = { now })
+        val file = File(createTempDirectory("hless-pstats").toString(), "stats.json")
+        val first = JsonFileStore(file)
+        ProviderStats(first).record("A", SearchOutcome.HIT)
+        first.flush()
+        val again = ProviderStats(JsonFileStore(file))
         assertEquals(1, again.counts("A").hits)
         assertEquals(0, again.counts("B").tries)
     }
@@ -108,8 +109,7 @@ class ProviderStatsTest {
     fun `hosters are counted without regard to case and listed most seen first`() {
         val s = stats()
         s.noteHoster("Voe"); s.noteHoster("DoodStream"); s.noteHoster("doodstream"); s.noteHoster("DOODSTREAM"); s.noteHoster("  ")
-        assertEquals(listOf("Voe" to 1).let { listOf("DoodStream" to 3) + it }, s.hosters())
-        assertEquals(listOf("DoodStream" to 3), s.hosters(limit = 1))
+        assertEquals(listOf("DoodStream" to 3, "Voe" to 1), s.hosters())
     }
 
     @Test

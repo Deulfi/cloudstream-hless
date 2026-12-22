@@ -3,7 +3,7 @@
 FROM eclipse-temurin:17-jre
 
 # bubblewrap runs the engine and its extensions in a sandbox (HLESS_SANDBOX, docs/linux-sandbox.md).
-# Docker's default profiles keep it from creating namespaces; hless then runs as before and says so.
+# Docker's default profiles keep it from creating namespaces; hless then runs without it and says so.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap && rm -rf /var/lib/apt/lists/*
 
 # The entrypoint starts as root only to give /data to this user, then drops to it.

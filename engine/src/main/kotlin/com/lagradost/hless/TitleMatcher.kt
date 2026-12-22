@@ -4,6 +4,7 @@ import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.EpisodeDto
 import com.lagradost.macos.models.SearchResultDto
 import me.xdrop.fuzzywuzzy.FuzzySearch
+import kotlin.math.abs
 
 /** Lowercase, drop a trailing ` (2019)` / ` [2019]`, `&` -> `and`, keep letters and digits. */
 fun normalize(title: String): String {
@@ -11,95 +12,85 @@ fun normalize(title: String): String {
     return withoutYear.replace("&", "and").filter { it.isLetterOrDigit() }
 }
 
-/** The engine meta types that may serve a Stremio type. */
+/** The engine's types that may serve a Stremio type. */
 fun wantedTypes(type: String): Set<String> = when (type) {
     "movie" -> setOf("Movie", "AnimeMovie", "Documentary", "Cartoon", "Others")
     "series" -> setOf("TvSeries", "Anime", "OVA", "Cartoon", "AsianDrama", "Documentary", "Others")
     else -> emptySet()
 }
 
-/** Provider tvTypes that make a provider eligible for Kitsu ids (3d). */
+/** A provider with one of these types is asked for Kitsu ids. */
 val kitsuProviderTypes: Set<String> = setOf("Anime", "AnimeMovie", "OVA")
-/** The engine meta types that may serve a Kitsu id (3d). */
+
+/** The engine's types that may serve a Kitsu id: a film when it has no [episode]. */
 fun wantedKitsuTypes(episode: Int?): Set<String> =
     if (episode == null) setOf("AnimeMovie", "Movie", "Anime", "OVA")
     else setOf("Anime", "OVA", "TvSeries", "Cartoon")
 
+/** The search result that is the title, or null when none is close enough; of two equally close ones, the first. */
+fun pickMatch(info: TitleInfo, wanted: Set<String>, results: List<SearchResultDto>): SearchResultDto? =
+    results.map { it to score(info, wanted, it) }
+        .filter { (_, score) -> score >= 60 }
+        .maxByOrNull { (_, score) -> score }
+        ?.first
+
 /**
- * Scores every result against every name of [info] and returns the best one
- * whose total is at least 60, else null.
- *
- * Name: exact after normalization 70, fuzzy ratio >= 92 gives 55, else the
- * result is discarded. Type in the wanted set +15, else discarded. Year:
- * equal +15, off by one +5, off by two or more -40, missing year 0.
- *
- * For a Kitsu id ([kitsu]) the wanted set comes from
- * [wantedKitsuTypes] with the requested [episode].
+ * The name counts 70 points when it is the same after [normalize] and 55 when it is nearly the same,
+ * a wanted type 15, the same year 15, the year before or after 5, any other year -40.
  */
-fun pickMatch(
-    info: TitleInfo,
-    type: String,
-    results: List<SearchResultDto>,
-    kitsu: Boolean = false,
-    episode: Int? = null,
-): SearchResultDto? {
-    val wanted = if (kitsu) wantedKitsuTypes(episode) else wantedTypes(type)
-    var best: SearchResultDto? = null
-    var bestScore = 0
-    for (result in results) {
-        // Some sites give the year only in the name: "Violent Night 2-Eine tödliche Bescherung (2026) Film" (Kinoger).
-        val resultYear = result.year ?: TRAILING_YEAR.find(result.name)?.groupValues?.get(1)?.toInt()
-        // Some searches call every result a series (Kinoger) and tell only on the title's page: another
-        // type counts in the same year, for less.
-        val typeOk = result.type in wanted
-        if (!typeOk && (resultYear == null || resultYear != info.year)) continue
-        val nameScore = info.names
-            .mapNotNull { name ->
-                val normalized = normalize(result.name)
-                val target = normalize(name)
-                when {
-                    normalized == target -> 70
-                    // Similar spelling counts only when the numbers agree: "spiderman" is
-                    // 94% of "spiderman2", and a sequel is a different film. A sequel comes out in
-                    // another year, though, so the same year on both sides lets the numbers differ.
-                    (digitsOf(normalized) == digitsOf(target) || (resultYear != null && resultYear == info.year)) &&
-                        FuzzySearch.ratio(normalized, target) >= 92 -> 55
-                    else -> null
-                }
-            }
-            .maxOrNull()
-            ?: continue
-        var score = nameScore + if (typeOk) 15 else 0
-        val infoYear = info.year
-        if (resultYear != null && infoYear != null) {
-            val diff = kotlin.math.abs(resultYear - infoYear)
-            score += when {
-                diff == 0 -> 15
-                diff == 1 -> 5
-                else -> -40
-            }
-        }
-        if (score > bestScore) {
-            bestScore = score
-            best = result
+private fun score(info: TitleInfo, wanted: Set<String>, result: SearchResultDto): Int {
+    // Some sites give the year only in the name: "Violent Night 2-Eine tödliche Bescherung (2026) Film" (Kinoger).
+    val year = result.year ?: TRAILING_YEAR.find(result.name)?.groupValues?.get(1)?.toInt()
+    val sameYear = year != null && year == info.year
+    // Some searches call every result a series (Kinoger) and tell only on the title's page: another
+    // type counts in the same year, for less.
+    val typeOk = result.type in wanted
+    if (!typeOk && !sameYear) return 0
+    val name = normalize(result.name)
+    val nameScore = info.names.maxOf {
+        val target = normalize(it)
+        when {
+            name == target -> 70
+            // Similar spelling counts only when the numbers agree: "spiderman" is
+            // 94% of "spiderman2", and a sequel is a different film. A sequel comes out in
+            // another year, though, so the same year on both sides lets the numbers differ.
+            (sameYear || digitsOf(name) == digitsOf(target)) && FuzzySearch.ratio(name, target) >= 92 -> 55
+            else -> 0
         }
     }
-    return if (bestScore >= 60) best else null
+    val yearScore = when {
+        year == null || info.year == null -> 0
+        sameYear -> 15
+        abs(year - info.year) == 1 -> 5
+        else -> -40
+    }
+    return nameScore + (if (typeOk) 15 else 0) + yearScore
 }
+
+private fun digitsOf(text: String): String = text.filter { it.isDigit() }
 
 /** How a provider lists a series: as one entry, one entry per season, or one entry per episode. */
 enum class EntryKind { SERIES, SEASON, EPISODE }
 
-class EntryMatch(val result: SearchResultDto, val kind: EntryKind)
+/** A provider's entry for a title; [name] is null when the address was remembered. */
+class EntryMatch(val url: String, val kind: EntryKind, val name: String? = null)
+
+/** What an entry's name says when it is one part of a series: "Fallout S01E04", or "Fallout - Staffel 1" with no episode. */
+private class SeriesPart(val title: String, val season: Int, val episode: Int?)
+
+private fun partOf(entryName: String): SeriesPart? {
+    val name = entryName.trim()
+    val match = EPISODE_SUFFIX.find(name) ?: SEASON_SUFFIX.find(name) ?: return null
+    val (title, season) = match.destructured
+    return SeriesPart(title, season.toInt(), match.groupValues.getOrNull(3)?.toInt())
+}
 
 private val EPISODE_SUFFIX = Regex("""^(.*?)[\s\-–:]*s(\d{1,2})\s*e(\d{1,3})\s*$""", RegexOption.IGNORE_CASE)
 private val SEASON_SUFFIX = Regex("""^(.*?)[\s\-–:]*(?:staffel|season|saison)\s*(\d{1,2})\s*$""", RegexOption.IGNORE_CASE)
 
-private fun baseMatches(info: TitleInfo, base: String, resultYear: Int?): Boolean {
-    val normalized = normalize(base)
-    if (normalized.isEmpty() || info.names.none { normalize(it) == normalized }) return false
-    val infoYear = info.year
-    return resultYear == null || infoYear == null || kotlin.math.abs(resultYear - infoYear) < 2
+private fun isTitle(info: TitleInfo, name: String): Boolean {
+    val normalized = normalize(name)
+    return normalized.isNotEmpty() && info.names.any { normalize(it) == normalized }
 }
 
 /**
@@ -108,145 +99,84 @@ private fun baseMatches(info: TitleInfo, base: String, resultYear: Int?): Boolea
  * or else the wanted season; null when the results hold neither.
  */
 fun pickSeriesEntry(info: TitleInfo, results: List<SearchResultDto>, season: Int, episode: Int): EntryMatch? {
-    var seasonEntry: EntryMatch? = null
-    for (r in results) {
-        EPISODE_SUFFIX.find(r.name.trim())?.let { m ->
-            if (m.groupValues[2].toInt() == season && m.groupValues[3].toInt() == episode &&
-                baseMatches(info, m.groupValues[1], r.year)
-            ) return EntryMatch(r, EntryKind.EPISODE)
-        }
-        if (seasonEntry == null) {
-            SEASON_SUFFIX.find(r.name.trim())?.let { m ->
-                if (m.groupValues[2].toInt() == season && baseMatches(info, m.groupValues[1], r.year)) {
-                    seasonEntry = EntryMatch(r, EntryKind.SEASON)
-                }
-            }
-        }
+    fun entry(wantedEpisode: Int?) = results.firstOrNull { result ->
+        val part = partOf(result.name)
+        part != null && part.season == season && part.episode == wantedEpisode &&
+            isTitle(info, part.title) && !isAnotherYear(result.year, info.year)
     }
-    return seasonEntry
+    return entry(episode)?.let { EntryMatch(it.url, EntryKind.EPISODE, it.name) }
+        ?: entry(null)?.let { EntryMatch(it.url, EntryKind.SEASON, it.name) }
 }
 
 /** True when the results list this title's episodes one by one (so a search for a single one may help). */
-fun listsEpisodes(info: TitleInfo, results: List<SearchResultDto>): Boolean =
-    results.any { r -> EPISODE_SUFFIX.find(r.name.trim())?.let { baseMatches(info, it.groupValues[1], r.year) } == true }
+fun listsEpisodes(info: TitleInfo, results: List<SearchResultDto>): Boolean = results.any { result ->
+    val part = partOf(result.name)
+    part?.episode != null && isTitle(info, part.title) && !isAnotherYear(result.year, info.year)
+}
 
 /** True when the results hold any episode or season entry of this title. */
-fun listsParts(info: TitleInfo, results: List<SearchResultDto>): Boolean = results.any { r ->
-    val name = r.name.trim()
-    val base = (EPISODE_SUFFIX.find(name) ?: SEASON_SUFFIX.find(name))?.groupValues?.get(1)
+fun listsParts(info: TitleInfo, results: List<SearchResultDto>): Boolean =
     // No year check: a season's entry often carries that season's year.
-    base != null && baseMatches(info, base, null)
+    results.any { result -> partOf(result.name)?.let { isTitle(info, it.title) } == true }
+
+/** Both years known and two or more apart. An impossible year (0, or Kellerkino's "19991999") counts as unknown. */
+internal fun isAnotherYear(found: Int?, wanted: Int?): Boolean =
+    found != null && wanted != null && found in 1880..2100 && abs(found - wanted) >= 2
+
+/** Of the versions of one episode the one with this [audio], else one that does not say, else any. */
+private fun List<EpisodeDto>.withAudio(audio: String = "sub"): EpisodeDto? =
+    firstOrNull { it.audio == audio } ?: firstOrNull { it.audio == null } ?: firstOrNull()
+
+/** The episode of a series entry. A list without any season numbers is season 1. */
+fun pickEpisode(details: DetailsDto, season: Int, episode: Int): EpisodeDto? {
+    val onlySeason = season == 1 && details.episodes.all { it.season == null }
+    return details.episodes.filter { it.episode == episode && (it.season == season || onlySeason) }.withAudio()
 }
 
 /** The episode of a per-season entry: its episodes often carry no season number. */
-fun pickSeasonEntryEpisode(details: DetailsDto, season: Int, episode: Int): EpisodeDto? {
-    val pool = details.episodes.filter { it.episode == episode && (it.season == null || it.season == season) }
-    return pool.firstOrNull { it.audio == "sub" } ?: pool.firstOrNull { it.audio == null } ?: pool.firstOrNull()
-}
+fun pickSeasonEntryEpisode(details: DetailsDto, season: Int, episode: Int): EpisodeDto? =
+    details.episodes.filter { it.episode == episode && (it.season == null || it.season == season) }.withAudio()
 
 /**
- * Finds the episode to hand to /links:
- * 1. an entry with this season and episode number;
- * 2. if no entry in the list has a season at all and season == 1: the entry
- *    with this episode number;
- * 3. else null (season not found);
- * 4. prefer audio == "sub", then audio == null, then the first.
- */
-fun pickEpisode(details: DetailsDto, season: Int, episode: Int): EpisodeDto? {
-    val candidates = details.episodes.filter { it.season == season && it.episode == episode }
-    val pool = if (candidates.isNotEmpty()) {
-        candidates
-    } else if (season == 1 && details.episodes.none { it.season != null }) {
-        details.episodes.filter { it.episode == episode }
-    } else {
-        return null
-    }
-    return pool.firstOrNull { it.audio == "sub" }
-        ?: pool.firstOrNull { it.audio == null }
-        ?: pool.first()
-}
-
-/**
- * The trailing season marker of a name, case-insensitive: `Season <n>`,
- * `<n>nd/rd/th Season`, `Part <n>`, a single digit 2-9, or the roman
- * numerals ` II`, ` III`, ` IV`. Null when the name carries none.
- */
-fun seasonMarker(name: String): Int? {
-    val n = name.lowercase().trim()
-    SEASON_N.find(n)?.let { return it.groupValues[1].toInt() }
-    ORDINAL_SEASON.find(n)?.let { return it.groupValues[1].toInt() }
-    PART_N.find(n)?.let { return it.groupValues[1].toInt() }
-    STANDALONE_N.find(n)?.let { return it.groupValues[1].toInt() }
-    ROMAN_N.find(n)?.let { return ROMAN[it.groupValues[1]] }
-    return null
-}
-
-/**
- * Finds the episode of a Kitsu entry (3d). Episodes with `season == 0` are
- * specials and are ignored throughout. Let `seasons` be the distinct seasons
- * of the remaining episodes:
- * 1. at most one season: the episode with `episode == episode`;
- * 2. several seasons and the matched result's name or the entry name ends
- *    in a season marker: that season, the episode with `episode == episode`;
- * 3. several seasons and no marker: the first season, the episode with
- *    `episode == episode`;
- * 4. nothing found by 1-3: absolute numbering - all episodes sorted by
- *    (season, episode), the one at position `episode` (1-based);
- * 5. variants of the same episode: prefer `audio == HLESS_ANIME_AUDIO`,
- *    then null, then the first.
- *
- * [matchName] is the provider's matched result name; when it carries a
- * season marker the provider lists each season as its own title, so the
- * matched result is that season and steps 2-4 are skipped.
+ * The episode of a Kitsu entry, whose ids carry no season. Of several seasons it takes the one
+ * that the name of the search result ([matchName]) or else of the entry ends in, or the first;
+ * an episode not found there is counted through all of them.
  *
  * Known to be wrong sometimes (Kitsu splits into parts while the provider
  * counts through, and the reverse); no special cases.
  */
-fun pickAnimeEpisode(
-    details: DetailsDto,
-    entryName: String,
-    matchName: String?,
-    episode: Int,
-): EpisodeDto? {
-    val episodes = details.episodes.filter { it.season != null && it.season != 0 }
-    val seasons = episodes.mapNotNull { it.season }.toSet()
-    if (seasons.size <= 1) return pickByEpisode(episodes, episode)
-    val matchMarker = seasonMarker(matchName ?: "")
-    if (matchMarker != null) {
-        return pickByEpisode(episodes.filter { it.season == matchMarker }, episode)
-            ?: pickByEpisode(episodes, episode)
-    }
-    val entryMarker = seasonMarker(entryName)
-    if (entryMarker != null) {
-        pickByEpisode(episodes.filter { it.season == entryMarker }, episode)?.let { return it }
-    }
-    val first = seasons.minOrNull()
-    if (first != null) {
-        pickByEpisode(episodes.filter { it.season == first }, episode)?.let { return it }
-    }
-    val sorted = episodes.sortedWith(compareBy<EpisodeDto> { e -> e.season ?: 0 }.thenBy { e -> e.episode ?: 0 })
-    if (episode in 1..sorted.size) {
-        val target = sorted[episode - 1]
-        val targetEpisode = target.episode ?: return null
-        return pickByEpisode(episodes.filter { it.season == target.season && it.episode == targetEpisode }, targetEpisode)
-    }
-    return null
+fun pickAnimeEpisode(details: DetailsDto, entryName: String, matchName: String?, episode: Int): EpisodeDto? {
+    // Season 0 holds the specials.
+    val numbered = details.episodes.filter { it.episode != null && it.season != 0 }
+    val episodes = numbered.filter { it.season != null }.ifEmpty { numbered }
+    val candidates = episodes.filter { it.episode == episode }
+    fun inSeason(season: Int?) = candidates.filter { it.season == season }.withAudio(Config.animeAudio)
+
+    val seasons = episodes.mapNotNull { it.season }.distinct()
+    if (seasons.size <= 1) return candidates.withAudio(Config.animeAudio)
+    seasonMarker(matchName.orEmpty())?.let { return inSeason(it) ?: candidates.withAudio(Config.animeAudio) }
+    seasonMarker(entryName)?.let(::inSeason)?.let { return it }
+    inSeason(seasons.min())?.let { return it }
+
+    val counted = episodes.distinctBy { it.season to it.episode }
+        .sortedWith(compareBy({ it.season }, { it.episode }))
+        .getOrNull(episode - 1) ?: return null
+    return episodes.filter { it.season == counted.season && it.episode == counted.episode }.withAudio(Config.animeAudio)
 }
 
-private fun pickByEpisode(pool: List<EpisodeDto>, episode: Int): EpisodeDto? {
-    val candidates = pool.filter { it.episode == episode }
-    return candidates.firstOrNull { it.audio == Config.animeAudio }
-        ?: candidates.firstOrNull { it.audio == null }
-        ?: candidates.firstOrNull()
+/** The season a name ends in: `Season 2`, `2nd Season`, `Part 2`, a lone digit from 2 to 9, or ` II` to ` IV`. */
+fun seasonMarker(name: String): Int? {
+    val n = name.lowercase().trim()
+    val number = SEASON_NUMBERS.firstNotNullOfOrNull { it.find(n) }?.groupValues?.get(1) ?: return null
+    return ROMAN[number] ?: number.toIntOrNull()
 }
 
-private fun digitsOf(text: String): String = text.filter { it.isDigit() }
-
-private val SEASON_N = Regex("""season (\d+)\s*$""")
-private val ORDINAL_SEASON = Regex("""(\d+)(?:st|nd|rd|th) season\s*$""")
-private val PART_N = Regex("""part (\d+)\s*$""")
-private val STANDALONE_N = Regex("""\s([2-9])\s*$""")
-private val ROMAN_N = Regex("""\s+(ii|iii|iv)\s*$""")
+private val SEASON_NUMBERS = listOf(
+    Regex("""season (\d+)$"""),
+    Regex("""(\d+)(?:st|nd|rd|th) season$"""),
+    Regex("""part (\d+)$"""),
+    Regex("""\s([2-9]|ii|iii|iv)$"""),
+)
 private val ROMAN = mapOf("ii" to 2, "iii" to 3, "iv" to 4)
 
 /** A year in brackets at the end, or before a last label such as " Film". */

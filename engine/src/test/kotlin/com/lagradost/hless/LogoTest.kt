@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -24,7 +25,7 @@ class LogoTest {
     fun `the corners are rounded and transparent, the inside is dark`() {
         assertEquals(0, alpha(0, 0))
         assertEquals(255, alpha(128, 20))
-        assertTrue(!white(20, 128))
+        assertFalse(white(20, 128))
     }
 
     @Test
@@ -35,7 +36,7 @@ class LogoTest {
         assertTrue(white(112, 177), "left leg")
         assertTrue(white(144, 177), "right leg")
         // above the neck there is nothing: where a head would be, the background shows
-        assertTrue(!white(128, 40), "a head")
-        assertTrue(!white(128, 52), "a head")
+        assertFalse(white(128, 40), "a head")
+        assertFalse(white(128, 52), "a head")
     }
 }

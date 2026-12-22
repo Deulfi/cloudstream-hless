@@ -1,13 +1,22 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.RepositoryTransport
 import kotlinx.coroutines.CancellationException
+import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.UnknownHostException
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 /**
@@ -16,9 +25,9 @@ import java.util.concurrent.TimeUnit
  * private, link-local, shared (100.64/10), reserved and documentation ranges are
  * not, and neither are the IPv6 forms that can carry an IPv4 address inside
  * (`::127.0.0.1`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`): a provider is
- * third-party code, and the addon must not become a way into the LAN (5b).
+ * third-party code, and the addon must not become a way into the LAN.
  */
-fun isPublicAddress(address: InetAddress): Boolean = com.lagradost.macos.RepositoryTransport.isPublicAddress(address)
+fun isPublicAddress(address: InetAddress): Boolean = RepositoryTransport.isPublicAddress(address)
 
 private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
@@ -26,13 +35,10 @@ private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 internal fun isIpLiteral(host: String): Boolean = host.contains(':') || IPV4_LITERAL.matches(host)
 
 /** Resolves like the system, but refuses a host if any of its addresses is not public. */
-class PublicOnlyDns(
-    private val delegate: Dns = Dns.SYSTEM,
-    private val allowPrivate: Boolean = false,
-) : Dns {
+class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         val addresses = delegate.lookup(hostname)
-        if (!allowPrivate && addresses.any { !isPublicAddress(it) }) throw UnknownHostException("blocked address")
+        if (addresses.any { !isPublicAddress(it) }) throw UnknownHostException("blocked address")
         return addresses
     }
 }
@@ -66,23 +72,23 @@ internal fun withoutCredentials(headers: Map<String, String>): Map<String, Strin
     headers.filterKeys { it.lowercase() !in CREDENTIAL_HEADERS }
 
 /** Remembers how far a call got, so a timeout can say where it stood still (DNS, connect, TLS, waiting for headers). */
-internal class CallProgress : okhttp3.EventListener() {
+internal class CallProgress : EventListener() {
     private val startedAt = System.nanoTime()
-    private val events = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val events = Collections.synchronizedList(ArrayList<String>())
 
     private fun at(event: String) {
         events += "$event@${(System.nanoTime() - startedAt) / 1_000_000}"
     }
 
-    override fun callStart(call: okhttp3.Call) = at("call")
-    override fun dnsStart(call: okhttp3.Call, domainName: String) = at("dns")
-    override fun dnsEnd(call: okhttp3.Call, domainName: String, inetAddressList: List<InetAddress>) = at("dns done")
-    override fun connectStart(call: okhttp3.Call, inetSocketAddress: java.net.InetSocketAddress, proxy: java.net.Proxy) = at("connect")
-    override fun secureConnectStart(call: okhttp3.Call) = at("tls")
-    override fun secureConnectEnd(call: okhttp3.Call, handshake: okhttp3.Handshake?) = at("tls done")
-    override fun connectEnd(call: okhttp3.Call, inetSocketAddress: java.net.InetSocketAddress, proxy: java.net.Proxy, protocol: okhttp3.Protocol?) = at("connected")
-    override fun requestHeadersEnd(call: okhttp3.Call, request: Request) = at("request sent")
-    override fun responseHeadersStart(call: okhttp3.Call) = at("response")
+    override fun callStart(call: Call) = at("call")
+    override fun dnsStart(call: Call, domainName: String) = at("dns")
+    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) = at("dns done")
+    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = at("connect")
+    override fun secureConnectStart(call: Call) = at("tls")
+    override fun secureConnectEnd(call: Call, handshake: Handshake?) = at("tls done")
+    override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) = at("connected")
+    override fun requestHeadersEnd(call: Call, request: Request) = at("request sent")
+    override fun responseHeadersStart(call: Call) = at("response")
 
     /** `call@0 dns@1 dns done@5029`: each stage and the millisecond it was reached; now included. */
     fun describe(): String {
@@ -91,12 +97,7 @@ internal class CallProgress : okhttp3.EventListener() {
     }
 }
 
-class ProbeResponse(
-    val status: Int,
-    /** Lower-cased header names; the first value of each. */
-    val headers: Map<String, String>,
-    val body: ByteArray,
-)
+class ProbeResponse(val status: Int, val headers: Headers, val body: ByteArray)
 
 /** One bounded HTTP request, or null on any failure (network, blocked address, timeout, redirect limit). */
 interface ProbeHttp {
@@ -110,7 +111,7 @@ interface ProbeHttp {
 }
 
 /**
- * The probe's HTTP client (5b): http and https only, redirects followed by
+ * The probe's HTTP client: http and https only, redirects followed by
  * hand (at most 3, every hop checked), connections only to public addresses,
  * short timeouts, a bounded body.
  */
@@ -121,7 +122,7 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.SECONDS)
-        .dns(PublicOnlyDns(allowPrivate = allowPrivate))
+        .dns(if (allowPrivate) Dns.SYSTEM else PublicOnlyDns())
         .dispatcher(dispatcher(total = 64, perHost = 16))
         .build()
 
@@ -136,7 +137,7 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         val callClient = client.newBuilder().eventListener(progress).build()
         // The class name only: the message of a network exception can carry the URL.
         fun failed(e: Exception) {
-            val host = url.toHttpUrlOrNull()?.host ?: "?"
+            val host = hostOf(url)
             RateLimitedLog.log("probe-failed:$host", "hless: probe failed host=$host: ${e.javaClass.simpleName}, ${progress.describe()}")
         }
         try {
@@ -144,18 +145,15 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
             val origin = current
             var sent = sanitizeProbeHeaders(headers)
             repeat(MAX_REDIRECTS + 1) {
-                if (current.scheme != "http" && current.scheme != "https") return null
                 if (!allowPrivate && isIpLiteral(current.host) && !isPublicAddress(InetAddress.getByName(current.host))) return null
                 val builder = Request.Builder().url(current).method(method, null)
                 for ((name, value) in sent) builder.header(name, value)
                 if (!sent.keys.any { it.equals("User-Agent", ignoreCase = true) }) builder.header("User-Agent", DEFAULT_AGENT)
                 if (range != null) builder.header("Range", range)
                 val response = callClient.newCall(builder.build()).await { response ->
-                    val seen = LinkedHashMap<String, String>()
-                    for (name in response.headers.names()) seen[name.lowercase()] = response.header(name).orEmpty()
-                    val redirect = response.code in REDIRECTS && "location" in seen
+                    val redirect = response.code in REDIRECTS && response.header("location") != null
                     val body = if (method == "HEAD" || redirect) ByteArray(0) else response.body.byteStream().readNBytes(maxBytes)
-                    ProbeResponse(response.code, seen, body)
+                    ProbeResponse(response.code, response.headers, body)
                 }
                 val location = response.headers["location"]
                 if (response.status !in REDIRECTS || location == null) return response

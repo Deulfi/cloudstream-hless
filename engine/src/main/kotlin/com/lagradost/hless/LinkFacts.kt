@@ -1,8 +1,9 @@
 package com.lagradost.hless
 
-/** What a probe found out about one link (5b). */
+/** An HLS master playlist, an HLS media playlist, or a plain file. */
 enum class Kind { MASTER, MEDIA, FILE }
 
+/** What a probe found out about one link. */
 data class LinkFacts(
     val kind: Kind,
     /** MASTER: the quality class of each variant (see [qualityClass]), highest first, distinct. Otherwise empty. */
@@ -13,11 +14,7 @@ data class LinkFacts(
     val durationSec: Double? = null,
     /** FILE: Content-Length or the total of Content-Range. */
     val sizeBytes: Long? = null,
-    /** MEDIA without #EXT-X-ENDLIST. */
-    val live: Boolean = false,
 )
-
-private val RESOLUTION = Regex("""[:,]RESOLUTION=(\d+)x(\d+)""")
 
 /**
  * The usual quality name of a picture size. A wide film is often cropped
@@ -34,6 +31,8 @@ fun qualityClass(width: Int, height: Int): Int = when {
     width >= 400 || height >= 230 -> 240
     else -> 144
 }
+
+private val RESOLUTION = Regex("""[:,]RESOLUTION=(\d+)x(\d+)""")
 private val BANDWIDTH = Regex("""[:,]BANDWIDTH=(\d+)""")
 private val AVERAGE_BANDWIDTH = Regex("""[:,]AVERAGE-BANDWIDTH=(\d+)""")
 private val EXTINF = Regex("""^#EXTINF:([0-9]+(?:\.[0-9]+)?)""")
@@ -47,7 +46,7 @@ private val CONTENT_RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption
  * bandwidths; counting them would double the variants.
  */
 fun parseHls(text: String): LinkFacts? {
-    val body = text.trimStart('﻿', ' ', '\t', '\r', '\n')
+    val body = text.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
     if (!body.startsWith("#EXTM3U")) return null
     val lines = body.lineSequence().map { it.trim() }.toList()
     val variants = lines.filter { it.startsWith("#EXT-X-STREAM-INF") }
@@ -67,13 +66,10 @@ fun parseHls(text: String): LinkFacts? {
             topBandwidthKbps = bandwidths.maxOrNull()?.let { (it / 1000).toInt() },
         )
     }
-    val ended = lines.any { it.startsWith("#EXT-X-ENDLIST") }
+    // Without an end it is a live stream, or one that is still growing.
+    if (lines.none { it.startsWith("#EXT-X-ENDLIST") }) return LinkFacts(Kind.MEDIA)
     val seconds = lines.mapNotNull { EXTINF.find(it)?.groupValues?.get(1)?.toDoubleOrNull() }.sum()
-    return LinkFacts(
-        kind = Kind.MEDIA,
-        durationSec = if (ended) seconds else null,
-        live = !ended,
-    )
+    return LinkFacts(Kind.MEDIA, durationSec = seconds)
 }
 
 /**

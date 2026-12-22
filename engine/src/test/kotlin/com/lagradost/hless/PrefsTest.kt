@@ -3,7 +3,10 @@ package com.lagradost.hless
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class PrefsTest {
     private val defaults = Settings(
@@ -37,11 +40,6 @@ class PrefsTest {
     }
 
     @Test
-    fun `only what differs is written`() {
-        assertEquals("""{"minH":720}""", String(Base64.getUrlDecoder().decode(encodePrefs(Prefs(minH = 720)))))
-    }
-
-    @Test
     fun `anything wrong with the segment gives the defaults, never an error`() {
         assertNull(decodePrefs(null))
         assertNull(decodePrefs(""))
@@ -50,9 +48,14 @@ class PrefsTest {
         assertNull(decodePrefs(segment("""{"minH":"abc"}""")))
         assertNull(decodePrefs(segment("""{"langs":"de"}""")))
         assertNull(decodePrefs(segment("""[1,2,3]""")))
-        assertNull(decodePrefs("A".repeat(8_001)))
-        // Short as text, but more than 6 KiB once decoded.
-        assertNull(decodePrefs(segment("""{"off":["${"a".repeat(6_200)}"]}""")))
+    }
+
+    @Test
+    fun `a segment of more than 8000 characters is not read`() {
+        val longest = """{"off":["${"a".repeat(5_988)}"]}"""
+        assertEquals(8_000, segment(longest).length)
+        assertNotNull(decodePrefs(segment(longest)))
+        assertNull(decodePrefs(segment("$longest ")))
     }
 
     @Test
@@ -106,8 +109,8 @@ class PrefsTest {
         assertEquals(SortMode.SIZE, settings.rank.sort)
         assertEquals(Variants.ALL, settings.variants)
         assertEquals(FlagMode.NONE, settings.display.flags)
-        assertEquals(false, settings.display.icons)
-        assertEquals(false, settings.proxy)
+        assertFalse(settings.display.icons)
+        assertFalse(settings.proxy)
         val ignored = Prefs(sort = "random", variants = "many", flags = "banana").resolve(defaults)
         assertEquals(defaults, ignored)
     }
@@ -125,25 +128,25 @@ class PrefsTest {
     fun `provider order, smart ordering, hosters and the note are read and bounded`() {
         val settings = Prefs(order = listOf("B", "A", " "), smart = false, hostOff = listOf("Voe", "DoodStream"), hint = false).resolve(defaults)
         assertEquals(listOf("B", "A"), settings.rank.order)
-        assertEquals(false, settings.rank.smart)
+        assertFalse(settings.rank.smart)
         assertEquals(listOf("Voe", "DoodStream"), settings.rank.hostersOff)
-        assertEquals(false, settings.hint)
+        assertFalse(settings.hint)
         val many = (1..300).map { "p$it" }
         val bounded = Prefs(order = many, hostOff = many).resolve(defaults).rank
         assertEquals(100, bounded.order.size)
         assertEquals(100, bounded.hostersOff.size)
         // not given: the server's values stay
-        assertEquals(true, Prefs().resolve(defaults).rank.smart)
-        assertEquals(true, Prefs().resolve(defaults).hint)
+        assertTrue(Prefs().resolve(defaults).rank.smart)
+        assertTrue(Prefs().resolve(defaults).hint)
     }
 
     @Test
     fun `a list of providers to keep replaces a long list of providers to drop`() {
         val rank = Prefs(only = listOf("A", "B"), off = listOf("B")).resolve(defaults).rank
         assertEquals(listOf("A", "B"), rank.providersAllow)
-        assertEquals(true, askProvider("A", rank))
-        assertEquals(false, askProvider("B", rank))      // off still applies
-        assertEquals(false, askProvider("C", rank))
+        assertTrue(askProvider("A", rank))
+        assertFalse(askProvider("B", rank))      // off still applies
+        assertFalse(askProvider("C", rank))
         // the server's own allow list can only be narrowed
         val server = defaults.copy(rank = defaults.rank.copy(providersAllow = listOf("A", "Z")))
         assertEquals(listOf("A"), Prefs(only = listOf("a", "Q")).resolve(server).rank.providersAllow)
@@ -155,7 +158,7 @@ class PrefsTest {
         val all = (1..90).map { "Provider$it" }
         val keep = all.take(20)
         val link = encodePrefs(Prefs(only = keep, order = all, first = all.take(3)))
-        assertEquals(true, link.length < 3_000)
+        assertTrue(link.length < 3_000)
         val back = decodePrefs(link)!!.resolve(defaults).rank
         assertEquals(keep, back.providersAllow)
     }

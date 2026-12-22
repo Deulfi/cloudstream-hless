@@ -3,6 +3,7 @@ package com.lagradost.hless
 import com.lagradost.macos.models.StreamLinkDto
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class StreamPipelineTest {
@@ -66,7 +67,7 @@ class StreamPipelineTest {
         val rendered = render(listOf(withTrailer), fallbackMinutes = 150)
         val dood = rendered.streams.single { "DoodStream" in it.description }
         assertTrue("💾 2.07 GB · ~1.8 Mbps" in dood.description, dood.description)
-        assertEquals(null, runtimeSeconds(listOf(kellerkino), null))
+        assertNull(runtimeSeconds(listOf(kellerkino), null))
         assertEquals(9000.0, runtimeSeconds(listOf(kellerkino), 150))
     }
 
@@ -79,8 +80,8 @@ class StreamPipelineTest {
     @Test
     fun `what was left out is counted by reason`() {
         val torrent = Item(link("https://t.example/x", 1080, "T", "TORRENT"))
-        val split = ProviderResult(ProviderRef("P", "p", null), listOf(torrent), emptyList())
-        val rendered = render(listOf(kellerkino, split))
+        val torrents = ProviderResult(ProviderRef("P", "p", null), listOf(torrent), emptyList())
+        val rendered = render(listOf(kellerkino, torrents))
         assertEquals(1, rendered.dropped[DropReason.TORRENT])
         assertEquals(2, rendered.links)
         assertEquals(1, rendered.streams.size)
@@ -104,8 +105,8 @@ class StreamPipelineTest {
         val server: (StreamLinkDto) -> String? = { "https://server-mf.example/proxy" }
         val own = Settings(ownProxy = OwnProxy("https://my-mf.example", "pw"))
         val url = render(listOf(kellerkino), own, mediaflow = server).streams.single().url!!
-        assertEquals(true, url.startsWith("https://my-mf.example/proxy/"))
-        assertEquals(true, url.contains("api_password=pw"))
+        assertTrue(url.startsWith("https://my-mf.example/proxy/"))
+        assertTrue(url.contains("api_password=pw"))
         assertEquals(
             listOf("https://dood.example/f.mp4"),
             render(listOf(kellerkino), own.copy(proxy = false), mediaflow = server).streams.map { it.url },
@@ -121,6 +122,6 @@ class StreamPipelineTest {
         assertEquals(2, strict.streams.size)
         assertEquals(1, strict.dropped[DropReason.BELOW_MIN_QUALITY])
         assertEquals(3, loose.streams.size)
-        assertEquals(null, loose.dropped[DropReason.BELOW_MIN_QUALITY])
+        assertNull(loose.dropped[DropReason.BELOW_MIN_QUALITY])
     }
 }

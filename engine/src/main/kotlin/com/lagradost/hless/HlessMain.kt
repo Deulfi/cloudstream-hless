@@ -3,9 +3,15 @@ package com.lagradost.hless
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
+import kotlin.concurrent.thread
+import kotlin.system.exitProcess
+
+private const val ENGINE_START_S = 120L
 
 fun main() {
     System.setProperty("java.awt.headless", "true")
@@ -15,17 +21,12 @@ fun main() {
         .joinToString("") { "%02x".format(it) }
     startEngine(token)
     IdleMemory.start()
+    Runtime.getRuntime().addShutdownHook(Thread({ HlessStores.flush() }, "hless-shutdown"))
 
     val client = OkHttpEngineClient("http://127.0.0.1:${Config.enginePort}", token)
-    val titles = TitleSource()
-    Runtime.getRuntime().addShutdownHook(Thread({ HlessStores.shutdown() }, "hless-shutdown"))
-
-    try {
-        runBlocking { client.awaitReady(timeoutMs = 120_000) }
-    } catch (e: Exception) {
-        System.err.println("hless: engine not ready: ${e.message}")
-        kotlin.system.exitProcess(1)
-    }
+    runBlocking {
+        withTimeoutOrNull(ENGINE_START_S * 1_000) { while (!client.isReady()) delay(500) }
+    } ?: fail("engine not ready after $ENGINE_START_S s")
     println("hless: engine ready on 127.0.0.1:${Config.enginePort}")
 
     // Background work lives in its own scope: the addon server below blocks this thread,
@@ -39,40 +40,32 @@ fun main() {
     // install; those providers simply appear when they are ready.
     background.launch { bootstrap(client) }
     val providers = ProviderCache(client)
-    startAddonServer(StreamServiceImpl(client, titles, providers = providers), client, providers)
+    startAddonServer(StreamServiceImpl(client, providers = providers), client, providers)
 }
 
-/**
- * In a bubblewrap child process when [Config.sandbox] allows and the machine
- * can (docs/linux-sandbox.md), else in this process as before.
- */
+/** In a bubblewrap child process (docs/linux-sandbox.md) when [Config.sandbox] asks for one, else in this process. */
 private fun startEngine(token: String) {
-    val (detected, unavailable) = if (!EngineSandbox.wanted(Config.sandbox, Config.shared)) null to null
-    else EngineSandbox.detect(publicEgress = !Config.extensionsLan)
-    val (host, failure) = if (unavailable != null || detected == null) detected to unavailable
-    else EngineSandbox.settle(detected)
-    when (val choice = EngineSandbox.choose(Config.sandbox, Config.shared, failure)) {
-        is EngineSandbox.Choice.Refuse -> {
-            System.err.println("hless: ${choice.reason}")
-            kotlin.system.exitProcess(1)
-        }
-        EngineSandbox.Choice.Sandbox -> {
-            val sandbox = host!!
-            EngineSandbox.supervise(EngineSandbox.start(sandbox, Config.enginePort, token))
-            val nested = if (sandbox.disableUserns) "" else ", nested user namespaces allowed: /proc/sys is read-only here"
-            println("hless: engine sandboxed (bwrap, ${sandbox.engineHeapMb} MB heap$nested)")
+    val choice = EngineSandbox.choose(Config.sandbox, Config.shared) {
+        EngineSandbox.find(publicEgress = !Config.extensionsLan)
+    }
+    when (choice) {
+        is EngineSandbox.Choice.Refuse -> fail(choice.reason)
+        is EngineSandbox.Choice.Sandbox -> {
+            EngineSandbox.supervise(EngineSandbox.start(choice.host, Config.enginePort, token))
+            val nested = if (choice.host.disableUserns) "" else ", nested user namespaces allowed"
+            println("hless: engine sandboxed (bwrap, ${choice.host.engineHeapMb} MB heap$nested)")
         }
         is EngineSandbox.Choice.InProcess -> {
             choice.warning?.let { println("hless: WARNING: $it") }
-            // Extensions run in this process, without a sandbox or the worker egress proxy: keep their
-            // traffic (and that of the pages they follow) off loopback and the LAN unless told otherwise.
-            com.lagradost.macos.network.PublicEgress.configure(allowLan = Config.extensionsLan)
-            com.lagradost.macos.SolveBridge.solverAgent = null
-            // The engine is started in-process with its own bearer token, handed over
-            // via argv (SEC-02 warns but accepts; stdin is for external supervisors).
-            Thread({
-                com.lagradost.macos.main(arrayOf(Config.enginePort.toString(), token))
-            }, "engine").apply { isDaemon = true }.start()
+            // The engine warns about a token in its arguments; these are on no command line.
+            thread(name = "engine", isDaemon = true) {
+                runEngine(arrayOf(Config.enginePort.toString(), token), allowLan = Config.extensionsLan)
+            }
         }
     }
+}
+
+private fun fail(reason: String): Nothing {
+    System.err.println("hless: $reason")
+    exitProcess(1)
 }

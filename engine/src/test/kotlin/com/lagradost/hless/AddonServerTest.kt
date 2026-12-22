@@ -2,29 +2,31 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.EpisodeDto
-import com.lagradost.macos.models.HealthDto
 import com.lagradost.macos.models.HomePageDto
 import com.lagradost.macos.models.HomePageListDto
-import com.lagradost.macos.models.LinksResponseDto
-import com.lagradost.macos.models.PluginDto
 import com.lagradost.macos.models.ProviderInfoDto
-import com.lagradost.macos.models.RepoPluginDto
-import com.lagradost.macos.models.RepositoryDto
 import com.lagradost.macos.models.SearchResultDto
-import com.lagradost.macos.models.SolvePendingDto
-import io.ktor.client.call.body
+import io.ktor.client.HttpClient
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
 import io.ktor.client.request.options
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.application
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 private class RecordingService(
     private val result: List<StremioStream> = emptyList(),
@@ -50,35 +52,25 @@ private class FakeClient(
     private val homeHandler: (String, Int) -> HomePageDto = { p, _ -> HomePageDto(provider = p, page = 1, lists = emptyList()) },
     private val searchResults: List<SearchResultDto> = emptyList(),
     private val details: DetailsDto? = null,
-) : EngineClient {
+) : EngineClient by unusedEngine {
     val homeCalls = mutableListOf<Pair<String, Int>>()
     val searchCalls = mutableListOf<Pair<String, String>>()
+    var ready = true
 
-    override suspend fun health(): HealthDto = error("not used")
-    override suspend fun awaitReady(timeoutMs: Long) = Unit
-    override suspend fun providers(timeoutMs: Long): List<ProviderInfoDto> = providers
+    override suspend fun isReady() = ready
+    override suspend fun providers() = providers
     override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
         searchCalls += providerId to query
         return searchResults
     }
-    override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto =
-        details ?: error("no details")
-    override suspend fun home(providerId: String, page: Int, timeoutMs: Long): HomePageDto {
+    override suspend fun details(providerId: String, url: String, timeoutMs: Long) = details ?: error("no details")
+    override suspend fun home(providerId: String, page: Int): HomePageDto {
         homeCalls += providerId to page
         return homeHandler(providerId, page)
     }
-    override suspend fun links(providerId: String, data: String, budgetMs: Long): LinksResponseDto = error("not used")
-    override suspend fun repos(timeoutMs: Long): List<RepositoryDto> = emptyList()
-    override suspend fun syncRepo(url: String, installAll: Boolean, timeoutMs: Long): RepositoryDto = error("not used")
-    override suspend fun consent(url: String, timeoutMs: Long) = Unit
-    override suspend fun repoPlugins(url: String, timeoutMs: Long): List<RepoPluginDto> = emptyList()
-    override suspend fun install(repoUrl: String, internalName: String, timeoutMs: Long): PluginDto = error("not used")
-    override suspend fun plugins(timeoutMs: Long): List<PluginDto> = emptyList()
-
-    override suspend fun pendingSolves(waitMs: Long): List<SolvePendingDto> = emptyList()
-
-    override suspend fun completeSolve(taskId: String, targetUrl: String, cookies: String, userAgent: String?) {}
 }
+
+private suspend fun HttpClient.json(path: String): JsonElement = Json.parseToJsonElement(get(path).bodyAsText())
 
 private val providerA = ProviderInfoDto(name = "A", providerId = "a", mainUrl = "https://a", language = "en", tvTypes = listOf("Movie"), hasMainPage = true)
 
@@ -136,7 +128,7 @@ class AddonServerTest {
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("*", response.headers[HttpHeaders.AccessControlAllowOrigin])
             assertEquals("*", response.headers[HttpHeaders.AccessControlAllowHeaders])
-            val json = Json.parseToJsonElement(response.body<String>())
+            val json = Json.parseToJsonElement(response.bodyAsText())
             assertEquals(
                 listOf("stream", "catalog", "meta"),
                 json.jsonObject["resources"]!!.jsonArray.map { it.jsonPrimitive.content },
@@ -157,17 +149,17 @@ class AddonServerTest {
         ))
         testApplication {
             application { addonModule(RecordingService(), engine, null) }
-            val json = Json.parseToJsonElement(client.get("/manifest.json").body<String>())
+            val json = client.json("/manifest.json")
             val catalogs = json.jsonObject["catalogs"]!!.jsonArray.map { it.jsonObject }
             assertEquals(
                 listOf(
                     "movie" to "hless-" + HlessId.b64url("a"),
                     "series" to "hless-" + HlessId.b64url("b"),
                 ),
-                catalogs.map { it["type"]!!.jsonPrimitive.content to it["id"]!!.jsonPrimitive.content },
+                catalogs.map { it.text("type") to it.text("id") },
             )
-            val extras = catalogs.single { it["id"]!!.jsonPrimitive.content == "hless-" + HlessId.b64url("a") }
-                .get("extra")!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
+            val extras = catalogs.single { it.text("id") == "hless-" + HlessId.b64url("a") }
+                .get("extra")!!.jsonArray.map { it.jsonObject.text("name") }
             assertEquals(listOf("search", "skip"), extras)
         }
     }
@@ -187,11 +179,11 @@ class AddonServerTest {
             application { addonModule(RecordingService(), engine, null) }
             val response = client.get("/catalog/movie/$id.json")
             assertEquals(HttpStatusCode.OK, response.status)
-            val metas = Json.parseToJsonElement(response.body<String>()).jsonObject["metas"]!!.jsonArray.map { it.jsonObject }
+            val metas = Json.parseToJsonElement(response.bodyAsText()).jsonObject["metas"]!!.jsonArray.map { it.jsonObject }
             assertEquals(1, metas.size)
-            assertEquals("A Movie", metas[0]["name"]!!.jsonPrimitive.content)
-            assertEquals("movie", metas[0]["type"]!!.jsonPrimitive.content)
-            assertEquals(HlessId("a", "https://a/m1").encode(), metas[0]["id"]!!.jsonPrimitive.content)
+            assertEquals("A Movie", metas[0].text("name"))
+            assertEquals("movie", metas[0].text("type"))
+            assertEquals(HlessId("a", "https://a/m1").encode(), metas[0].text("id"))
             assertEquals(listOf("a" to 1), engine.homeCalls)
         }
     }
@@ -212,7 +204,7 @@ class AddonServerTest {
             application { addonModule(RecordingService(), engine, null) }
             assertEquals(HttpStatusCode.BadGateway, client.get("/catalog/movie/$id.json").status)
             broken = false
-            kotlinx.coroutines.delay(100)
+            delay(100)
             val movie = client.get("/catalog/movie/$id.json")
             assertEquals(HttpStatusCode.OK, movie.status)
             assertEquals("max-age=600", movie.headers[HttpHeaders.CacheControl])
@@ -231,9 +223,9 @@ class AddonServerTest {
             application { addonModule(RecordingService(), engine, null) }
             val response = client.get("/catalog/movie/$id/search=found.json")
             assertEquals(HttpStatusCode.OK, response.status)
-            val metas = Json.parseToJsonElement(response.body<String>()).jsonObject["metas"]!!.jsonArray.map { it.jsonObject }
+            val metas = Json.parseToJsonElement(response.bodyAsText()).jsonObject["metas"]!!.jsonArray.map { it.jsonObject }
             assertEquals(1, metas.size)
-            assertEquals("Found", metas[0]["name"]!!.jsonPrimitive.content)
+            assertEquals("Found", metas[0].text("name"))
             assertEquals(listOf("a" to "found"), engine.searchCalls)
         }
     }
@@ -272,15 +264,15 @@ class AddonServerTest {
             application { addonModule(RecordingService(), engine, null) }
             val response = client.get("/meta/movie/$id.json")
             assertEquals(HttpStatusCode.OK, response.status)
-            val json = Json.parseToJsonElement(response.body<String>()).jsonObject
+            val json = Json.parseToJsonElement(response.bodyAsText()).jsonObject
             val meta = json["meta"]!!.jsonObject
-            assertEquals("A Movie", meta["name"]!!.jsonPrimitive.content)
-            assertEquals("2020", meta["releaseInfo"]!!.jsonPrimitive.content)
+            assertEquals("A Movie", meta.text("name"))
+            assertEquals("2020", meta.text("releaseInfo"))
             val videos = meta["videos"]!!.jsonArray.map { it.jsonObject }
             assertEquals(2, videos.size)
-            assertEquals(HlessId("a", "https://a/m1", 1, 1).encode(), videos[0]["id"]!!.jsonPrimitive.content)
-            assertEquals("E1", videos[0]["title"]!!.jsonPrimitive.content)
-            assertEquals("Episode 2", videos[1]["title"]!!.jsonPrimitive.content)
+            assertEquals(HlessId("a", "https://a/m1", 1, 1).encode(), videos[0].text("id"))
+            assertEquals("E1", videos[0].text("title"))
+            assertEquals("Episode 2", videos[1].text("title"))
         }
     }
 
@@ -295,7 +287,7 @@ class AddonServerTest {
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(listOf("series" to "tt0944947:1:2"), service.calls)
             assertEquals("max-age=60", response.headers[HttpHeaders.CacheControl])
-            val json = Json.parseToJsonElement(response.body<String>())
+            val json = Json.parseToJsonElement(response.bodyAsText())
             assertEquals(1, json.jsonObject["streams"]!!.jsonArray.size)
         }
     }
@@ -318,7 +310,7 @@ class AddonServerTest {
             val response = client.get("/stream/movie/tt0111161.json")
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("no-store", response.headers[HttpHeaders.CacheControl])
-            val json = Json.parseToJsonElement(response.body<String>())
+            val json = Json.parseToJsonElement(response.bodyAsText())
             assertEquals(0, json.jsonObject["streams"]!!.jsonArray.size)
         }
     }
@@ -349,11 +341,11 @@ class AddonServerTest {
 
     @Test
     fun `healthz says no while the engine is down`() {
-        var engineUp = true
+        val engine = FakeClient()
         testApplication {
-            application { addonModule(RecordingService(), FakeClient(), null, healthy = { engineUp }) }
+            application { addonModule(RecordingService(), engine, null) }
             assertEquals(HttpStatusCode.OK, client.get("/healthz").status)
-            engineUp = false
+            engine.ready = false
             assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/healthz").status)
         }
     }
@@ -365,7 +357,7 @@ class AddonServerTest {
             application { addonModule(service, FakeClient(), null) }
             val response = client.get("/stream/movie/tt0111161.json")
             assertEquals("no-store", response.headers[HttpHeaders.CacheControl])
-            assertEquals(1, Json.parseToJsonElement(response.body<String>()).jsonObject["streams"]!!.jsonArray.size)
+            assertEquals(1, Json.parseToJsonElement(response.bodyAsText()).jsonObject["streams"]!!.jsonArray.size)
         }
     }
 
@@ -373,10 +365,10 @@ class AddonServerTest {
     fun `the manifest says the addon is configurable`() {
         testApplication {
             application { addonModule(RecordingService(), FakeClient(), null) }
-            val json = Json.parseToJsonElement(client.get("/manifest.json").body<String>()).jsonObject
+            val json = client.json("/manifest.json").jsonObject
             val hints = json["behaviorHints"]!!.jsonObject
-            assertEquals("true", hints["configurable"]!!.jsonPrimitive.content)
-            assertEquals("false", hints["configurationRequired"]!!.jsonPrimitive.content)
+            assertEquals("true", hints.text("configurable"))
+            assertEquals("false", hints.text("configurationRequired"))
         }
     }
 
@@ -418,10 +410,10 @@ class AddonServerTest {
         val segment = encodePrefs(Prefs(off = listOf("B")))
         testApplication {
             application { addonModule(RecordingService(), engine, null) }
-            val json = Json.parseToJsonElement(client.get("/c~$segment/manifest.json").body<String>()).jsonObject
+            val json = client.json("/c~$segment/manifest.json").jsonObject
             assertEquals(
                 listOf("A"),
-                json["catalogs"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content },
+                json["catalogs"]!!.jsonArray.map { it.jsonObject.text("name") },
             )
         }
     }
@@ -432,14 +424,14 @@ class AddonServerTest {
             application { addonModule(RecordingService(), FakeClient(), null) }
             val response = client.get("/configure")
             assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(true, response.headers[HttpHeaders.ContentType]!!.startsWith("text/html"))
-            assertEquals(true, response.headers["Content-Security-Policy"]!!.contains("default-src 'none'"))
+            assertTrue(response.headers[HttpHeaders.ContentType]!!.startsWith("text/html"))
+            assertTrue(response.headers["Content-Security-Policy"]!!.contains("default-src 'none'"))
             assertEquals("no-store", response.headers[HttpHeaders.CacheControl])
-            val html = response.body<String>()
-            assertEquals(true, html.contains("Hless configuration"))
+            val html = response.bodyAsText()
+            assertTrue(html.contains("Hless configuration"))
             // It talks to nothing but this server.
-            assertEquals(false, html.contains("http://"))
-            assertEquals(false, html.contains("https://"))
+            assertFalse(html.contains("http://"))
+            assertFalse(html.contains("https://"))
             assertEquals(HttpStatusCode.OK, client.get("/c~abc/configure").status)
         }
     }
@@ -454,12 +446,12 @@ class AddonServerTest {
             application {
                 addonModule(RecordingService(), engine, null, defaults = Settings(rank = RankSettings(providersDeny = listOf("Hidden"))))
             }
-            val body = client.get("/api/providers").body<String>()
+            val body = client.get("/api/providers").bodyAsText()
             val list = Json.parseToJsonElement(body).jsonArray.map { it.jsonObject }
-            assertEquals(listOf("A"), list.map { it["name"]!!.jsonPrimitive.content })
+            assertEquals(listOf("A"), list.map { it.text("name") })
             assertEquals(setOf("name", "language", "types", "hits", "tries", "usefulness"), list.single().keys)
-            assertEquals(false, body.contains("secret-id"))
-            assertEquals(false, body.contains("private.example"))
+            assertFalse(body.contains("secret-id"))
+            assertFalse(body.contains("private.example"))
         }
     }
 
@@ -473,21 +465,21 @@ class AddonServerTest {
                     server = ServerInfo(mediaflow = true, publicUrl = "https://hless.example"),
                 )
             }
-            val json = Json.parseToJsonElement(client.get("/api/server").body<String>()).jsonObject
+            val json = client.json("/api/server").jsonObject
             assertEquals(setOf("mediaflow", "publicUrl", "denied", "defaults"), json.keys)
-            assertEquals("true", json["mediaflow"]!!.jsonPrimitive.content)
-            assertEquals("https://hless.example", json["publicUrl"]!!.jsonPrimitive.content)
+            assertEquals("true", json.text("mediaflow"))
+            assertEquals("https://hless.example", json.text("publicUrl"))
             val defaults = json["defaults"]!!.jsonObject
             assertEquals(
                 setOf("langs", "minH", "maxH", "first", "sort", "perProv", "total", "variants", "flags", "icons", "proxy", "smart", "hint", "order", "hostOff", "wait"),
                 defaults.keys,
             )
-            assertEquals("720", defaults["minH"]!!.jsonPrimitive.content)
+            assertEquals("720", defaults.text("minH"))
         }
     }
 
     @Test
-    fun `the new routes honour the secret prefix too`() {
+    fun `every route honours the secret prefix`() {
         testApplication {
             application { addonModule(RecordingService(), FakeClient(), "s3cret") }
             for (path in listOf("/configure", "/api/server", "/api/providers", "/api/hosters", "/c~abc/configure", "/c~abc/manifest.json")) {
@@ -523,8 +515,8 @@ class AddonServerTest {
             val response = client.get("/logo.png")
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("image/png", response.headers[HttpHeaders.ContentType])
-            assertEquals(true, response.headers[HttpHeaders.CacheControl]!!.contains("max-age"))
-            val bytes = response.body<ByteArray>()
+            assertTrue(response.headers[HttpHeaders.CacheControl]!!.contains("max-age"))
+            val bytes = response.bodyAsBytes()
             assertEquals(listOf(0x89, 0x50, 0x4E, 0x47), bytes.take(4).map { it.toInt() and 0xFF })
             assertEquals(HttpStatusCode.NotFound, client.get("/s3cret/logo.png").status)
         }
@@ -534,12 +526,11 @@ class AddonServerTest {
     fun `the manifest is called Hless and points at the icon, as the proxy forwarded the request`() {
         testApplication {
             application { addonModule(RecordingService(), FakeClient(), null) }
-            fun manifest(block: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {}) = kotlinx.coroutines.runBlocking {
-                Json.parseToJsonElement(client.get("/manifest.json", block).body<String>()).jsonObject
-            }
+            suspend fun manifest(block: HttpRequestBuilder.() -> Unit = {}) =
+                Json.parseToJsonElement(client.get("/manifest.json", block).bodyAsText()).jsonObject
             val plain = manifest()
-            assertEquals("Hless", plain["name"]!!.jsonPrimitive.content)
-            assertEquals(true, plain["logo"]!!.jsonPrimitive.content.endsWith("/logo.png"))
+            assertEquals("Hless", plain.text("name"))
+            assertTrue(plain.text("logo")!!.endsWith("/logo.png"))
             // The test client is not a trusted proxy: its forwarded headers change nothing.
             val untrusted = manifest {
                 headers.append("X-Forwarded-Proto", "https")
@@ -547,12 +538,12 @@ class AddonServerTest {
             }
             assertEquals(plain["logo"], untrusted["logo"])
             val hostile = manifest { headers.append("X-Forwarded-Host", "evil.example/\"><script>") }
-            assertEquals(true, hostile["logo"]!!.jsonPrimitive.content.startsWith("http://localhost") || hostile["logo"]!!.jsonPrimitive.content.contains("localhost"))
+            assertEquals(plain["logo"], hostile["logo"])
         }
         testApplication {
             application { addonModule(RecordingService(), FakeClient(), null, server = ServerInfo(publicUrl = "https://p.example/")) }
-            val json = Json.parseToJsonElement(client.get("/manifest.json").body<String>()).jsonObject
-            assertEquals("https://p.example/logo.png", json["logo"]!!.jsonPrimitive.content)
+            val json = client.json("/manifest.json").jsonObject
+            assertEquals("https://p.example/logo.png", json.text("logo"))
         }
     }
 
@@ -563,17 +554,17 @@ class AddonServerTest {
             application {
                 addonModule(RecordingService(streams, complete = false, loading = 2, hiddenQuality = 1, hiddenHoster = 3), FakeClient(), null)
             }
-            val rows = Json.parseToJsonElement(client.get("/stream/movie/tt0111161.json").body<String>())
+            val rows = client.json("/stream/movie/tt0111161.json")
                 .jsonObject["streams"]!!.jsonArray.map { it.jsonObject }
             assertEquals(2, rows.size)
             val note = rows.last()
-            assertEquals(null, note["url"])
-            assertEquals(true, note["name"]!!.jsonPrimitive.content.contains("loading"))
-            val text = note["description"]!!.jsonPrimitive.content
-            assertEquals(true, text.contains("2 sources still loading"))
-            assertEquals(true, text.contains("1 hidden by your resolution filter"))
-            assertEquals(true, text.contains("3 hidden by your hoster filter"))
-            assertEquals(true, note["externalUrl"]!!.jsonPrimitive.content.endsWith("/configure"))
+            assertNull(note["url"])
+            assertTrue(note.text("name")!!.contains("loading"))
+            val text = note.text("description")!!
+            assertTrue(text.contains("2 sources still loading"))
+            assertTrue(text.contains("1 hidden by your resolution filter"))
+            assertTrue(text.contains("3 hidden by your hoster filter"))
+            assertTrue(note.text("externalUrl")!!.endsWith("/configure"))
         }
     }
 
@@ -583,57 +574,54 @@ class AddonServerTest {
         testApplication {
             application { addonModule(RecordingService(streams, complete = false, loading = 2), FakeClient(), null) }
             val off = encodePrefs(Prefs(hint = false))
-            assertEquals(1, Json.parseToJsonElement(client.get("/c~$off/stream/movie/tt0111161.json").body<String>()).jsonObject["streams"]!!.jsonArray.size)
+            assertEquals(1, client.json("/c~$off/stream/movie/tt0111161.json").jsonObject["streams"]!!.jsonArray.size)
         }
         testApplication {
             application { addonModule(RecordingService(streams), FakeClient(), null) }
-            assertEquals(1, Json.parseToJsonElement(client.get("/stream/movie/tt0111161.json").body<String>()).jsonObject["streams"]!!.jsonArray.size)
+            assertEquals(1, client.json("/stream/movie/tt0111161.json").jsonObject["streams"]!!.jsonArray.size)
         }
     }
 
     @Test
     fun `the hosters api lists names and counts only`() {
-        val store = JsonFileStore(java.io.File(kotlin.io.path.createTempDirectory("hless-hosters").toString(), "s.json"), background = false)
-        val stats = ProviderStats(store)
+        val stats = ProviderStats(tempStore())
         stats.noteHoster("DoodStream"); stats.noteHoster("doodstream"); stats.noteHoster("Voe")
         testApplication {
             application { addonModule(RecordingService(), FakeClient(), null, stats = stats) }
-            val list = Json.parseToJsonElement(client.get("/api/hosters").body<String>()).jsonArray.map { it.jsonObject }
-            assertEquals(listOf("DoodStream", "Voe"), list.map { it["name"]!!.jsonPrimitive.content })
-            assertEquals(listOf("2", "1"), list.map { it["seen"]!!.jsonPrimitive.content })
+            val list = client.json("/api/hosters").jsonArray.map { it.jsonObject }
+            assertEquals(listOf("DoodStream", "Voe"), list.map { it.text("name") })
+            assertEquals(listOf("2", "1"), list.map { it.text("seen") })
             assertEquals(setOf("name", "seen"), list.first().keys)
         }
     }
 
     @Test
     fun `the providers api shows how often each found something`() {
-        val store = JsonFileStore(java.io.File(kotlin.io.path.createTempDirectory("hless-stats"). toString(), "s.json"), background = false)
-        val stats = ProviderStats(store)
+        val stats = ProviderStats(tempStore())
         stats.record("A", SearchOutcome.HIT); stats.record("A", SearchOutcome.MISS)
         val engine = FakeClient(providers = listOf(ProviderInfoDto(name = "A", providerId = "a", mainUrl = "https://a", language = "de", tvTypes = listOf("Movie"))))
         testApplication {
             application { addonModule(RecordingService(), engine, null, stats = stats) }
-            val a = Json.parseToJsonElement(client.get("/api/providers").body<String>()).jsonArray.single().jsonObject
-            assertEquals("1", a["hits"]!!.jsonPrimitive.content)
-            assertEquals("2", a["tries"]!!.jsonPrimitive.content)
-            assertEquals("likely", a["usefulness"]!!.jsonPrimitive.content)
+            val a = client.json("/api/providers").jsonArray.single().jsonObject
+            assertEquals("1", a.text("hits"))
+            assertEquals("2", a.text("tries"))
+            assertEquals("likely", a.text("usefulness"))
         }
     }
 
     @Test
     fun `a shared server keeps what others searched for to itself`() {
-        val store = JsonFileStore(java.io.File(kotlin.io.path.createTempDirectory("hless-shared").toString(), "s.json"), background = false)
-        val stats = ProviderStats(store)
+        val stats = ProviderStats(tempStore())
         stats.record("A", SearchOutcome.HIT)
         stats.noteHoster("Voe"); stats.noteHoster("Voe"); stats.noteHoster("DoodStream")
         val engine = FakeClient(providers = listOf(ProviderInfoDto(name = "A", providerId = "a", mainUrl = "https://a", language = "de", tvTypes = listOf("Movie"))))
         testApplication {
             application { addonModule(RecordingService(), engine, null, server = ServerInfo(shared = true), stats = stats) }
-            val a = Json.parseToJsonElement(client.get("/api/providers").body<String>()).jsonArray.single().jsonObject
+            val a = client.json("/api/providers").jsonArray.single().jsonObject
             assertEquals(setOf("name", "language", "types"), a.keys)
-            val hosters = Json.parseToJsonElement(client.get("/api/hosters").body<String>()).jsonArray.map { it.jsonObject }
+            val hosters = client.json("/api/hosters").jsonArray.map { it.jsonObject }
             // names only, alphabetical: neither counts nor an order that gives the counts away
-            assertEquals(listOf("DoodStream", "Voe"), hosters.map { it["name"]!!.jsonPrimitive.content })
+            assertEquals(listOf("DoodStream", "Voe"), hosters.map { it.text("name") })
             assertEquals(setOf("name"), hosters.first().keys)
         }
     }
@@ -647,8 +635,8 @@ class AddonServerTest {
             val third = client.get("/stream/movie/tt0111161.json")
             assertEquals(HttpStatusCode.OK, third.status)
             assertEquals("no-store", third.headers[HttpHeaders.CacheControl])
-            val row = Json.parseToJsonElement(third.body<String>()).jsonObject["streams"]!!.jsonArray.single().jsonObject
-            assertEquals(true, row["description"]!!.jsonPrimitive.content.startsWith("Too many requests"))
+            val row = Json.parseToJsonElement(third.bodyAsText()).jsonObject["streams"]!!.jsonArray.single().jsonObject
+            assertTrue(row.text("description")!!.startsWith("Too many requests"))
             assertEquals(2, service.calls.size)
             // browsing has ten times the room
             repeat(20) { assertEquals(HttpStatusCode.BadRequest, client.get("/catalog/other/x.json").status) }

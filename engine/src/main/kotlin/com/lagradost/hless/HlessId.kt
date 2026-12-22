@@ -59,7 +59,7 @@ object IdSigner {
 }
 
 /**
- * Our addon ids (3b): `hless:<b64url(providerId)>:<b64url(url)>[:<season>:<episode>]:<signature>`.
+ * Our addon ids: `hless:<b64url(providerId)>:<b64url(url)>[:<season>:<episode>]:<signature>`.
  * Base64url without padding, so an encoded id contains none of `/`, `+`, `=`
  * or spaces. An id without a valid signature does not decode.
  */

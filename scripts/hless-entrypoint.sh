@@ -17,9 +17,9 @@ done
 heap=${HLESS_HEAP_MB:-$(( ${mem_mb:-512} * ${HLESS_HEAP_PERCENT:-60} / 100 ))}
 [ "$heap" -lt 192 ] && heap=192
 
-# Extensions run inside this JVM (or, sandboxed, in a child of it), so it should not run as root. Started as root
-# (the container image) with a `hless` user present, hand the data directory to
-# that user and drop to it. HLESS_RUN_AS_ROOT=true keeps root; already a normal
+# Extensions run inside this JVM (or, sandboxed, in a child of it), so it should not run
+# as root. Started as root (the container image) with a `hless` user present, hand the data
+# directory to that user and drop to it. HLESS_RUN_AS_ROOT=true keeps root; already a normal
 # user (systemd, docker --user), nothing changes.
 data="${HLESS_DATA:-/data}"
 drop=""
@@ -32,10 +32,10 @@ if [ "$(id -u)" = 0 ] && [ "${HLESS_RUN_AS_ROOT:-false}" != true ] && id hless >
   fi
 fi
 
-# With HLESS_SANDBOX=on, or auto (the default) with HLESS_SHARED=true, the addon runs
-# the engine and its extensions in a bubblewrap child JVM (docs/linux-sandbox.md). When bubblewrap can create its
-# namespaces here, split the heap: a third for the addon, the rest for the engine.
-# hless itself decides with a full trial run; this check only sizes the heaps.
+# With HLESS_SANDBOX=on, or auto (the default) with HLESS_SHARED=true, the addon runs the
+# engine and its extensions in a bubblewrap child JVM (docs/linux-sandbox.md). When bubblewrap
+# can create its namespaces here, split the heap: a third for the addon, the rest for the
+# engine. hless itself decides with a full trial run; this check only sizes the heaps.
 addon_heap=$heap
 engine_opt=""
 sandbox_mode=$(printf %s "${HLESS_SANDBOX:-auto}" | tr 'A-Z' 'a-z')
@@ -66,5 +66,5 @@ exec $drop java --add-modules=jdk.incubator.foreign --enable-native-access=ALL-U
   -XX:TieredStopAtLevel=1 -Xms16m "-Xmx${addon_heap}m" $engine_opt \
   -XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:-ShrinkHeapInSteps -XX:+ExitOnOutOfMemoryError \
   -Dsun.net.inetaddr.ttl=600 -Djava.awt.headless=true \
-  -Dcs.cloudstream.home="${HLESS_DATA:-/data}" \
+  -Dcs.cloudstream.home="$data" \
   -cp "${HLESS_JAR:-/app/daemon.jar}" "$@"

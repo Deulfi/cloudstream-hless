@@ -1,17 +1,12 @@
 package com.lagradost.hless
 
 import com.lagradost.macos.models.StreamLinkDto
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-/** One engine link with what a probe found out about it (5b). */
+/** One engine link with what a probe found out about it. */
 data class Item(val link: StreamLinkDto, val facts: LinkFacts? = null)
 
-private data class Group(val source: String, val host: String)
-
-private fun hostOf(url: String): String = url.toHttpUrlOrNull()?.host.orEmpty()
-
 /**
- * Folds the variant playlists of an HLS master into the master (5b).
+ * Folds the variant playlists of an HLS master into the master.
  *
  * Extensions often return a master playlist and, again, each of its variants
  * as separate links. Within one provider's links, a group is the HLS links
@@ -28,12 +23,11 @@ fun fold(items: List<Item>, keepVariants: Boolean): List<Item> {
     val dropped = HashSet<Int>()
     val groups = items.withIndex()
         .filter { it.value.link.type == "M3U8" }
-        .groupBy { Group(it.value.link.source, hostOf(it.value.link.url)) }
+        .groupBy { it.value.link.source to hostOf(it.value.link.url) }
     for (members in groups.values) {
-        val masters = members.filter { it.value.facts?.kind == Kind.MASTER }
-        if (masters.isEmpty()) continue
-        val keep = masters.maxByOrNull { it.value.facts!!.heights.size }!!
-        val heights = keep.value.facts!!.heights
+        val keep = members.filter { it.value.facts?.kind == Kind.MASTER }
+            .maxByOrNull { it.value.facts?.heights.orEmpty().size } ?: continue
+        val heights = keep.value.facts?.heights.orEmpty()
         for (member in members) {
             if (member.index == keep.index) continue
             val facts = member.value.facts

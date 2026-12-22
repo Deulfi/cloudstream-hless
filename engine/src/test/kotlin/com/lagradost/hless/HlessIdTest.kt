@@ -37,7 +37,7 @@ class HlessIdTest {
     fun `an id this server did not sign does not decode`() {
         val good = HlessId("prov", "https://example.com/x").encode()
         val parts = good.split(":")
-        // an unsigned id of the old shape
+        // no signature
         assertNull(HlessId.decode("hless:" + parts[1] + ":" + parts[2]))
         // a made-up URL under a real signature
         val forged = "hless:" + parts[1] + ":" + HlessId.b64url("http://10.0.0.1/admin") + ":" + parts[3]

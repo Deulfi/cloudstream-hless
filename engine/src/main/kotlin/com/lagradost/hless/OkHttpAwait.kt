@@ -4,6 +4,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import java.io.IOException
 import kotlin.coroutines.resume
@@ -31,8 +32,10 @@ internal suspend fun <T> Call.await(read: (Response) -> T): T = suspendCancellab
     })
 }
 
-/** OkHttp's default lets only 5 asynchronous calls run per host, and the engine is one host. */
+/** OkHttp's default runs only 5 asynchronous calls to one host at a time; the others wait. */
 internal fun dispatcher(total: Int, perHost: Int): Dispatcher = Dispatcher().apply {
     maxRequests = total
     maxRequestsPerHost = perHost
 }
+
+internal fun hostOf(url: String): String? = url.toHttpUrlOrNull()?.host
