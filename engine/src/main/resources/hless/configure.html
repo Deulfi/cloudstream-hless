@@ -61,7 +61,7 @@
 
   <section>
     <h2>Languages</h2>
-    <p class="hint">Providers in the first language are listed first.</p>
+    <p class="hint">You only get streams in these languages, the first one first. If none is listed, you get all languages.</p>
     <ul class="list" id="langs"></ul>
     <div class="row">
       <input type="text" id="lang-new" placeholder="code, e.g. de" maxlength="3" size="8" aria-label="Language code">
@@ -232,7 +232,7 @@
     var names = providers.map(function (p) { return p.name; });
     var savedOrder = (pick('order') || []).filter(function (n) { return names.indexOf(n) >= 0; });
     st = {
-      langs: (pick('langs') || []).slice(),
+      langs: (pick('langs') || []).map(function (l) { return l.toLowerCase().split(/[-_]/)[0]; }),
       minH: pick('minH'), maxH: pick('maxH'),
       order: savedOrder.concat(names.filter(function (n) { return savedOrder.indexOf(n) < 0; })),
       pinned: (pick('first') || []).slice(),
@@ -253,14 +253,15 @@
     select.value = value;
   }
 
+  function langsChanged() { changed(); renderLangs(); fillLangFilter(); renderProviders(); }
   function renderLangs() {
     var ul = $('langs'); ul.textContent = '';
     st.langs.forEach(function (code, i) {
       var li = document.createElement('li');
       li.appendChild(text('span', code.toUpperCase(), 'name'));
-      li.appendChild(button('▲', 'Move up', function () { move(st.langs, i, i - 1); changed(); renderLangs(); }));
-      li.appendChild(button('▼', 'Move down', function () { move(st.langs, i, i + 1); changed(); renderLangs(); }));
-      li.appendChild(button('✕', 'Remove', function () { st.langs.splice(i, 1); changed(); renderLangs(); }));
+      li.appendChild(button('▲', 'Move up', function () { move(st.langs, i, i - 1); langsChanged(); }));
+      li.appendChild(button('▼', 'Move down', function () { move(st.langs, i, i + 1); langsChanged(); }));
+      li.appendChild(button('✕', 'Remove', function () { st.langs.splice(i, 1); langsChanged(); }));
       ul.appendChild(li);
     });
   }
@@ -272,10 +273,12 @@
     if (type === 'Movie' || type === 'AnimeMovie' || type === 'Documentary') return 'movie';
     return type === 'Live' ? 'live' : 'series';
   }
+  /** Whether the provider has a picked language. The others are not asked, so the page does not list them. */
+  function wanted(p) { return !st.langs.length || !p.language || st.langs.indexOf(p.language) >= 0; }
   /** Whether the filters above the list let this provider through. */
   function visible(name) {
     var p = byName(name);
-    return name.toLowerCase().indexOf(pf.text) >= 0 && (!pf.lang || p.language === pf.lang) &&
+    return wanted(p) && name.toLowerCase().indexOf(pf.text) >= 0 && (!pf.lang || p.language === pf.lang) &&
       (!pf.type || p.types.some(function (t) { return typeGroup(t) === pf.type; }));
   }
   function moveVisible(i, d) {
@@ -289,16 +292,20 @@
   }
   function fillLangFilter() {
     var counts = {}, select = $('pf-lang');
-    providers.forEach(function (p) { counts[p.language] = (counts[p.language] || 0) + 1; });
+    providers.filter(wanted).forEach(function (p) { counts[p.language] = (counts[p.language] || 0) + 1; });
+    select.textContent = '';
     option(select, '', 'All languages');
     Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; }).forEach(function (l) {
       option(select, l, (l || '?') + ' (' + counts[l] + ')');
     });
+    if (!counts[pf.lang]) pf.lang = '';
+    select.value = pf.lang;
   }
 
   function renderProviders() {
     var ul = $('providers'); ul.textContent = '';
-    var enabled = providers.filter(function (p) { return st.off.indexOf(p.name) < 0; }).length;
+    var listed = providers.filter(wanted);
+    var enabled = listed.filter(function (p) { return st.off.indexOf(p.name) < 0; }).length;
     st.order.forEach(function (name, i) {
       if (!visible(name)) return;
       var p = byName(name), li = document.createElement('li');
@@ -325,7 +332,7 @@
       }));
       ul.appendChild(li);
     });
-    $('pf-count').textContent = ul.children.length + ' of ' + providers.length + ' shown · ' + enabled + ' on';
+    $('pf-count').textContent = ul.children.length + ' of ' + listed.length + ' shown · ' + enabled + ' on';
   }
 
   function renderHosters() {
@@ -359,7 +366,7 @@
   function prefs() {
     var d = server.defaults, out = {};
     var names = providers.map(function (p) { return p.name; });
-    if (!same(st.langs, d.langs) && st.langs.length) out.langs = st.langs;
+    if (!same(st.langs, d.langs)) out.langs = st.langs;
     if (st.minH !== d.minH) out.minH = st.minH;
     if (st.maxH !== d.maxH) out.maxH = st.maxH;
     var off = st.off.filter(function (n) { return names.indexOf(n) >= 0; });
@@ -436,7 +443,7 @@
     $('pf-none').addEventListener('click', function () { setShown(false); });
     $('lang-add').addEventListener('click', function () {
       var v = $('lang-new').value.trim().toLowerCase();
-      if (/^[a-z]{2,3}$/.test(v) && st.langs.indexOf(v) < 0) { st.langs.push(v); $('lang-new').value = ''; changed(); renderLangs(); }
+      if (/^[a-z]{2,3}$/.test(v) && st.langs.indexOf(v) < 0) { st.langs.push(v); $('lang-new').value = ''; langsChanged(); }
     });
     $('copy').addEventListener('click', function () {
       var input = $('url'); input.select();

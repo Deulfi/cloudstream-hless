@@ -1,16 +1,19 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.models.ProviderInfoDto
 import java.util.EnumMap
 
 /** Why a link did not end up in the list; counted, never shown. */
 enum class DropReason {
-    TORRENT, NOT_HTTP, SPLIT_AUDIO, DRM_NO_MEDIAFLOW, HOSTER_OFF, BELOW_MIN_QUALITY, ABOVE_MAX_QUALITY, DUPLICATE, OVER_CAP,
+    TORRENT, NOT_HTTP, SPLIT_AUDIO, DRM_NO_MEDIAFLOW, HOSTER_OFF, OTHER_LANGUAGE,
+    BELOW_MIN_QUALITY, ABOVE_MAX_QUALITY, DUPLICATE, OVER_CAP,
 }
 
 /** One ranked stream with the metadata the ranker needs. */
 data class Candidate(
     val stream: StremioStream,
     val providerName: String,
+    /** The link's own language, or else its provider's. */
     val providerLanguage: String?,
     /** The highest height; <= 0 and 400 are unknown (see [knownHeight]). */
     val quality: Int,
@@ -26,6 +29,7 @@ enum class SortMode { LANG, QUALITY, PROVIDER, SIZE }
 
 /** Which providers are asked, and which of their streams are listed in what order. */
 data class RankSettings(
+    /** The languages wanted, the most important first; empty = all. */
     val langs: List<String> = emptyList(),
     /** Hide streams whose highest known height is below this. 0 = off. Unknown heights are kept. */
     val minQuality: Int = 0,
@@ -52,6 +56,14 @@ fun askProvider(name: String, settings: RankSettings): Boolean {
     fun List<String>.hasName() = any { it.equals(name, ignoreCase = true) }
     return !settings.providersDeny.hasName() && (settings.providersAllow.isEmpty() || settings.providersAllow.hasName())
 }
+
+/** The same, and the provider's language is one the person picked. */
+fun askProvider(provider: ProviderInfoDto, settings: RankSettings): Boolean =
+    askProvider(provider.name, settings) && wantsLanguage(provider.language, settings.langs)
+
+/** Whether [langs] lets streams in this language through. Empty lets all through; an unknown language always passes. */
+fun wantsLanguage(language: String?, langs: List<String>): Boolean =
+    langs.isEmpty() || languageCode(language) == null || langIndex(language, langs) < langs.size
 
 /**
  * Filters by height, sorts, keeps only the best-ranked copy of a URL, and cuts at the

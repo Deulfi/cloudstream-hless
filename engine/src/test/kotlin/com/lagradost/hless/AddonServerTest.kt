@@ -437,6 +437,18 @@ class AddonServerTest {
     }
 
     @Test
+    fun `a language that is not picked has no catalogs, but the configuration page still knows its providers`() {
+        val engine = FakeClient(providers = listOf(providerA, providerA.copy(name = "B", providerId = "b", language = "de-DE")))
+        testApplication {
+            application { addonModule(RecordingService(), engine, null, defaults = Settings(rank = RankSettings(langs = listOf("de")))) }
+            val catalogs = client.json("/manifest.json").jsonObject["catalogs"]!!.jsonArray.map { it.jsonObject.text("id") }
+            assertEquals(listOf<String?>("hless-" + HlessId.b64url("b")), catalogs)
+            val offered = client.json("/api/providers").jsonArray.map { it.jsonObject.text("name") to it.jsonObject.text("language") }
+            assertEquals(listOf<Pair<String?, String?>>("A" to "en", "B" to "de"), offered)
+        }
+    }
+
+    @Test
     fun `the providers api lists names only`() {
         val engine = FakeClient(providers = listOf(
             ProviderInfoDto(name = "A", providerId = "secret-id", mainUrl = "https://private.example", language = "de", tvTypes = listOf("Movie")),

@@ -14,7 +14,7 @@ class ConfigValues(private val env: Map<String, String>) {
     val mediaflowUrl: String? = text("HLESS_MEDIAFLOW_URL")?.removeSuffix("/")
     val mediaflowPassword: String? = text("HLESS_MEDIAFLOW_PASSWORD")
     val tmdbKey: String? = text("HLESS_TMDB_KEY")
-    val langs: List<String> = list("HLESS_LANGS", listOf("en"))
+    val langs: List<String> = list("HLESS_LANGS").mapNotNull(::languageCode).distinct()
     val minQuality: Int = int("HLESS_MIN_QUALITY", 0)
     val maxPerProvider: Int = int("HLESS_MAX_PER_PROVIDER", 6)
     val maxStreams: Int = int("HLESS_MAX_STREAMS", 40)
@@ -58,10 +58,13 @@ class ConfigValues(private val env: Map<String, String>) {
     } ?: SandboxMode.AUTO
 
     /**
-     * Settings that work but put something at risk on a shared server; logged at startup.
+     * Settings that are ignored, or that put something at risk on a shared server; logged at startup.
      * Never refused: a server that ran yesterday must still start today.
      */
     fun warnings(): List<String> = buildList {
+        for (language in list("HLESS_LANGS").filter { languageCode(it) == null }) {
+            add("HLESS_LANGS: '$language' is not a language code such as en, so it is ignored")
+        }
         if (shared && mediaflowUrl != null && mediaflowPassword != null && !mediaflowEncrypt) {
             add("HLESS_SHARED is on and HLESS_MEDIAFLOW_ENCRYPT is off: every player gets your MediaFlow password in its stream URLs")
         }

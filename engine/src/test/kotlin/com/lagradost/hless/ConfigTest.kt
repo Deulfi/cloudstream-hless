@@ -34,7 +34,7 @@ class ConfigTest {
         assertNull(config.mediaflowUrl)
         assertNull(config.mediaflowPassword)
         assertNull(config.tmdbKey)
-        assertEquals(listOf("en"), config.langs)
+        assertEquals(emptyList(), config.langs)
         assertEquals(0, config.minQuality)
         assertEquals(6, config.maxPerProvider)
         assertEquals(40, config.maxStreams)
@@ -92,6 +92,13 @@ class ConfigTest {
             val failure = assertFailsWith<IllegalStateException> { ConfigValues(env) }
             assertTrue(failure.message!!.contains(env.keys.single()))
         }
+    }
+
+    @Test
+    fun `a language that is no code is reported, not used`() {
+        val config = ConfigValues(mapOf("HLESS_LANGS" to "DE, german, pt-BR, de"))
+        assertEquals(listOf("de", "pt"), config.langs)
+        assertTrue(config.warnings().single().contains("'german'"))
     }
 
     @Test

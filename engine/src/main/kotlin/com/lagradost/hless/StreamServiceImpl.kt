@@ -145,7 +145,7 @@ class StreamServiceImpl(
             ?: return StreamResult(emptyList(), false)
         val types = if (parsed.isKitsu) kitsuProviderTypes else wantedTypes(effectiveType)
         val asked = providers.get().filter { provider ->
-            provider.tvTypes.any { it in types } && askProvider(provider.name, settings.rank) &&
+            provider.tvTypes.any { it in types } && askProvider(provider, settings.rank) &&
                 !BlockedHosts.isBlocked(hostOf(provider.mainUrl))
         }
         val wanted = ArrayList<ProviderTask>()
@@ -187,17 +187,9 @@ class StreamServiceImpl(
      */
     private fun order(providers: List<ProviderInfoDto>, rank: RankSettings): List<Pair<ProviderInfoDto, Usefulness>> {
         val position = rank.order.withIndex().associate { it.value.lowercase() to it.index }
-        val langs = rank.langs.map { it.lowercase() }
         // Read once: they may change while this sorts.
         val hits = if (rank.smart) providers.associate { it.name to stats.counts(it.name).hits } else emptyMap()
-        fun usefulness(provider: ProviderInfoDto): Usefulness {
-            if (!rank.smart) return Usefulness.UNKNOWN
-            val learned = stats.classify(provider.name)
-            // A provider in a language the person did not pick goes last, unless it has delivered lately.
-            val foreign = langs.isNotEmpty() && provider.language.lowercase() !in langs
-            return if (foreign && learned != Usefulness.LIKELY) Usefulness.DORMANT else learned
-        }
-        return providers.map { it to usefulness(it) }.sortedWith(
+        return providers.map { it to if (rank.smart) stats.classify(it.name) else Usefulness.UNKNOWN }.sortedWith(
             compareBy(
                 { it.second.ordinal },
                 { if (rank.smart) langIndex(it.first.language, rank.langs) else 0 },
@@ -215,7 +207,7 @@ class StreamServiceImpl(
     private suspend fun hlessStreams(id: String, settings: Settings): StreamResult {
         val hless = HlessId.decode(id) ?: return StreamResult(emptyList(), true)
         val provider = providers.get().firstOrNull { it.providerId == hless.providerId }
-        if (provider == null || !askProvider(provider.name, settings.rank)) return StreamResult(emptyList(), true)
+        if (provider == null || !askProvider(provider, settings.rank)) return StreamResult(emptyList(), true)
         if (settings.serverProxy) MediaFlow.wake(scope)
         val details = client.details(hless.providerId, hless.url, timeoutMs = 20_000)
         val data = if (hless.episode != null) pickEpisode(details, hless.season ?: 1, hless.episode)?.data

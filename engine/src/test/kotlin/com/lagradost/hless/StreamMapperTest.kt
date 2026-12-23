@@ -78,6 +78,14 @@ class StreamMapperTest {
     }
 
     @Test
+    fun `a language in the link's name sets the flag and the binge group`() {
+        val candidate = stream(map(link("https://a", name = "VOE [Englisch]"), language = "de"))
+        assertEquals("en", candidate.providerLanguage)
+        assertTrue(candidate.stream.name.contains("🇬🇧"))
+        assertEquals("hless|provId|s|1080|en", candidate.stream.behaviorHints?.bingeGroup)
+    }
+
+    @Test
     fun `mediaflow url is used with a binge group`() {
         val candidate = stream(map(link("https://a"), mediaflow = { "https://mf.example/proxy/stream?d=x" }))
         assertEquals("https://mf.example/proxy/stream?d=x", candidate.stream.url)

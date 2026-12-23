@@ -73,6 +73,17 @@ class StreamDisplayTest {
     }
 
     @Test
+    fun `a link's language is the only one its name gives in brackets at the end`() {
+        assertEquals("en", linkLanguage("VOE [Englisch]"))
+        assertEquals("de", linkLanguage("Doodstream [Deutsch · Untertitel]"))
+        assertEquals("ta", linkLanguage("Castle [Tamil] "))
+        assertEquals("he", linkLanguage("VOE [Hebrew]"))
+        for (name in listOf("VOE", "VOE [1080p]", "VOE [Hindi-English]", "[German] VOE", "VOE [The German Doctor]", "VOE [Latin]")) {
+            assertNull(linkLanguage(name), name)
+        }
+    }
+
+    @Test
     fun `an unknown language is shown as letters, never as a guessed flag`() {
         assertEquals("🇯🇵", languageLabel("ja", FlagMode.EMOJI))
         assertEquals("🇰🇷", languageLabel("ko", FlagMode.EMOJI))

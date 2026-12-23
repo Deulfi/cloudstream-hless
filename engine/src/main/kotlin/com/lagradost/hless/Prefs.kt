@@ -73,7 +73,9 @@ private fun names(list: List<String>?, max: Int = MAX_LIST): List<String>? =
 fun Prefs?.resolve(defaults: Settings): Settings {
     if (this == null) return defaults
     val rank = defaults.rank
-    val chosenLangs = langs.orEmpty().mapNotNull(::languageCode).distinct().take(20).ifEmpty { rank.langs }
+    // An empty list is a choice too: all languages.
+    val chosenLangs = if (langs?.isEmpty() == true) emptyList<String>()
+        else langs.orEmpty().mapNotNull(::languageCode).distinct().take(20).ifEmpty { rank.langs }
     val min = minH?.coerceIn(0, 4_320) ?: rank.minQuality
     var max = maxH?.coerceIn(0, 4_320) ?: rank.maxQuality
     if (min > 0 && max in 1 until min) max = 0

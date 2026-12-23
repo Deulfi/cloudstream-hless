@@ -24,6 +24,8 @@ data class MapContext(
     val hostersOff: Set<String> = emptySet(),
     /** The MediaFlow URL for a link, or null to hand the link over as it is. */
     val mediaflow: (StreamLinkDto) -> String? = { null },
+    /** The languages the person picked; empty = all. */
+    val langs: List<String> = emptyList(),
 )
 
 sealed interface MapResult {
@@ -43,6 +45,9 @@ object StreamMapper {
         if (!link.url.startsWith("http://") && !link.url.startsWith("https://")) return MapResult.Dropped(DropReason.NOT_HTTP)
         if (link.audioTracks.isNotEmpty()) return MapResult.Dropped(DropReason.SPLIT_AUDIO)
         if (link.source.trim().lowercase() in ctx.hostersOff) return MapResult.Dropped(DropReason.HOSTER_OFF)
+        val ownLanguage = linkLanguage(link.name)
+        val language = ownLanguage ?: provider.language
+        if (!wantsLanguage(language, ctx.langs)) return MapResult.Dropped(DropReason.OTHER_LANGUAGE)
         val proxy = ctx.mediaflow(link)
         if (link.drm != null && proxy == null) return MapResult.Dropped(DropReason.DRM_NO_MEDIAFLOW)
 
@@ -64,14 +69,15 @@ object StreamMapper {
             type = link.type,
             provider = provider.name,
             source = link.source,
-            language = provider.language,
+            language = language,
             sizeBytes = sizeBytes,
             bitrateKbps = bitrateKbps,
             subtitleLanguages = streamSubtitles.map { it.lang },
         )
         // The binge group uses the link's own label, not the probe's, so it stays
         // the same whether or not a probe worked.
-        val bingeGroup = "hless|${provider.id}|${link.source}|${knownHeight(link.quality) ?: 0}"
+        val bingeGroup = "hless|${provider.id}|${link.source}|${knownHeight(link.quality) ?: 0}" +
+            ownLanguage?.let { "|$it" }.orEmpty()
 
         // Every player takes a plain https link as it is.
         val direct = proxy != null || link.headers.isEmpty() && link.url.startsWith("https://")
@@ -91,7 +97,7 @@ object StreamMapper {
             Candidate(
                 stream = stream,
                 providerName = provider.name,
-                providerLanguage = provider.language,
+                providerLanguage = language,
                 quality = heights.maxOrNull() ?: link.quality,
                 url = link.url,
                 lowQuality = heights.minOrNull() ?: link.quality,

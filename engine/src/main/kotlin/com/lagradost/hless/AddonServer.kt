@@ -113,7 +113,7 @@ fun Application.addonModule(
             get("/") { call.respondRedirect("$prefix${call.cfgSegment()}/configure") }
             get("/manifest.json") {
                 val rank = call.settings(defaults).rank
-                val asked = providers.get().filter { askProvider(it.name, rank) }
+                val asked = providers.get().filter { askProvider(it, rank) }
                 call.respond(manifest(asked, logo = call.origin(server.publicUrl, trustedProxies) + "/logo.png"))
             }
             get("/stream/{type}/{id}.json") {
@@ -126,7 +126,7 @@ fun Application.addonModule(
             // ask is not asked here either, whatever id a client writes by hand.
             val allowed: suspend ApplicationCall.(String) -> Boolean = { providerId ->
                 val rank = settings(defaults).rank
-                providers.get().any { it.providerId == providerId && askProvider(it.name, rank) }
+                providers.get().any { it.providerId == providerId && askProvider(it, rank) }
             }
             fun browse(path: String, answer: suspend ApplicationCall.() -> Unit) = get(path) {
                 if (browseLimit.allow(call.clientAddress(trustedProxies))) call.answer() else call.tooMany()
@@ -143,7 +143,7 @@ fun Application.addonModule(
                 call.respond(offered.map { provider ->
                     buildJsonObject {
                         put("name", provider.name)
-                        put("language", provider.language)
+                        put("language", languageCode(provider.language).orEmpty())
                         put("types", jsonStrings(provider.tvTypes))
                         if (server.shared) return@buildJsonObject
                         val counts = stats.counts(provider.name)

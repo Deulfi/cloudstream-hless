@@ -616,17 +616,31 @@ class StreamServiceImplTest {
     }
 
     @Test
-    fun `providers in a language that was not picked search last and are not waited for`() = runBlocking {
-        val tamil = provider("tamil").copy(language = "ta")
+    fun `providers in a language that was not picked are not asked`() = runBlocking {
         val fake = FakeClient(
-            providers = listOf(tamil, provider("english")),
-            searchDelayMs = mapOf("tamil" to 60_000L),
-            links = mapOf("english" to listOf(link("https://english.example/stream"))),
+            providers = listOf(provider("tamil").copy(language = "ta"), provider("english")),
+            links = listOf("tamil", "english").associateWith { listOf(link("https://$it.example/stream")) },
         )
-        val service = service(fake, deadlineMs = 20_000, minWaitMs = 10_000, quietMs = 10_000)
-        val started = System.currentTimeMillis()
-        val result = service.streams("movie", "tt0000043", Settings(rank = RankSettings(langs = listOf("en", "de"))))
+        val result = service(fake).streams("movie", "tt0000043", Settings(rank = RankSettings(langs = listOf("en", "de"))))
         assertEquals(listOf("https://english.example/stream"), result.streams.map { it.url })
-        assertTrue(System.currentTimeMillis() - started < 5_000)
+        assertEquals(listOf("english"), fake.searches.toList().map { it.first })
+    }
+
+    @Test
+    fun `a link that names its language counts as that language`() = runBlocking {
+        val fake = FakeClient(
+            providers = listOf(provider("kino").copy(language = "de")),
+            links = mapOf(
+                "kino" to listOf(
+                    link("https://kino.example/en").copy(name = "VOE [Englisch]"),
+                    link("https://kino.example/de").copy(name = "VOE [Deutsch · Untertitel]"),
+                    link("https://kino.example/plain"),
+                ),
+            ),
+        )
+        suspend fun urls(id: String, vararg langs: String) =
+            service(fake).streams("movie", id, Settings(rank = RankSettings(langs = langs.toList()))).streams.map { it.url }
+        assertEquals(setOf("https://kino.example/de", "https://kino.example/plain"), urls("tt0000045", "de").toSet())
+        assertEquals("https://kino.example/en", urls("tt0000046", "de", "en").last())
     }
 }

@@ -41,6 +41,7 @@ fun renderStreams(
         runtimeSec = runtimeSeconds(results, runtimeFallbackMinutes),
         display = settings.display,
         hostersOff = settings.rank.hostersOff.map { it.trim().lowercase() }.toSet(),
+        langs = settings.rank.langs,
         mediaflow = when {
             !settings.proxy -> { _ -> null }
             settings.ownProxy != null -> { link -> MediaFlow.wrap(settings.ownProxy.url, settings.ownProxy.password, link) }

@@ -34,6 +34,8 @@ docker run -d --name hless --restart unless-stopped \
 
 `HLESS_REPOS` takes the address of a repository's `repo.json`, its
 `cloudstreamrepo://` link or its short code. Separate several with commas.
+`HLESS_LANGS` lists the languages you want, e.g. `de,en`. Streams in other
+languages are left out.
 
 1. Open `http://<server>:7000/`. The first start installs the extensions, which
    can take a minute or two (`docker logs -f hless` shows the progress). Reload the
@@ -83,7 +85,7 @@ are defaults that each user can change on the configuration page.
 | :--- | :--- | :--- |
 | `HLESS_REPOS` | none | Extension repositories, comma-separated. Removing one later does not uninstall its extensions. |
 | `HLESS_PLUGINS` | `*` | Internal names of the extensions to install, comma-separated. `*` installs all of them. |
-| `HLESS_LANGS` | `en` | Preferred languages, e.g. `de,en`. Others are listed last. |
+| `HLESS_LANGS` | all | The languages you want, the most important first, e.g. `de,en`. Streams in other languages are left out. |
 | `HLESS_MIN_QUALITY`, `HLESS_MAX_QUALITY` | `0` | Lowest and highest resolution, e.g. `720` and `1080`. `0` is no limit. Streams of unknown resolution are always listed. |
 | `HLESS_PROVIDERS_DENY` | none | Names of providers that are never used. |
 | `HLESS_PUBLIC_URL` | none | Public address of the addon, see [HTTPS](#https). |

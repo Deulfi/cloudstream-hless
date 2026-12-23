@@ -100,7 +100,7 @@ class PrefsTest {
         assertEquals(listOf("B", "A"), rank.providersFirst)
         assertEquals(listOf("de", "pt"), rank.langs)
         assertEquals(listOf("en"), Prefs(langs = listOf("x", "123")).resolve(defaults).rank.langs)
-        assertEquals(listOf("en"), Prefs(langs = emptyList()).resolve(defaults).rank.langs)
+        assertEquals(emptyList(), Prefs(langs = emptyList()).resolve(defaults).rank.langs)
     }
 
     @Test

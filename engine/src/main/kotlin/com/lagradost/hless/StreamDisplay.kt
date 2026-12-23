@@ -57,6 +57,23 @@ fun languageCode(language: String?): String? {
     return base.takeIf { it.length in 2..3 && it.all { c -> c in 'a'..'z' } }
 }
 
+/** Languages by their German and English names. Without Latin: in a link's name that is Latin American Spanish. */
+private val LANGUAGE_NAMES = (Locale.getISOLanguages().toList() - "la").map(Locale::forLanguageTag).flatMap { language ->
+    listOf(Locale.GERMAN, Locale.ENGLISH).map { language.getDisplayLanguage(it).lowercase(Locale.ROOT) to language.language }
+}.toMap()
+private val LAST_BRACKETS = Regex("""\[([^\]]*)]\s*$""")
+private val WORD = Regex("""\p{L}+""")
+
+/**
+ * The language a link's name gives in brackets at its end, as in `VOE [Englisch]` or
+ * `VOE [Deutsch · Untertitel]`; null when it gives none or several (`[Hindi-English]`).
+ */
+fun linkLanguage(name: String): String? {
+    val brackets = LAST_BRACKETS.find(name)?.groupValues?.get(1) ?: return null
+    val named = WORD.findAll(brackets.lowercase(Locale.ROOT)).map { LANGUAGE_NAMES[it.value] }.toList()
+    return named.firstOrNull()?.takeIf { first -> named.all { it == null || it == first } }
+}
+
 /** The language as a flag, as upper-case letters, or nothing, per [mode]. Unknown codes are never turned into a guessed flag. */
 fun languageLabel(language: String?, mode: FlagMode): String? {
     val code = languageCode(language) ?: return null

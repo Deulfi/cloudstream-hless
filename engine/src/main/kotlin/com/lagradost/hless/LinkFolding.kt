@@ -10,7 +10,8 @@ data class Item(val link: StreamLinkDto, val facts: LinkFacts? = null)
  *
  * Extensions often return a master playlist and, again, each of its variants
  * as separate links. Within one provider's links, a group is the HLS links
- * with the same source name and host. If a probe confirmed a master in the
+ * with the same source name and host (and the same name, if that tells the
+ * language: a German and an English version stay apart). If a probe confirmed a master in the
  * group, the group keeps that master (the one with the most variants) and
  * drops its other masters, its media playlists, and unprobed links whose
  * height is one of the master's. A group without a confirmed master is left
@@ -23,7 +24,7 @@ fun fold(items: List<Item>, keepVariants: Boolean): List<Item> {
     val dropped = HashSet<Int>()
     val groups = items.withIndex()
         .filter { it.value.link.type == "M3U8" }
-        .groupBy { it.value.link.source to hostOf(it.value.link.url) }
+        .groupBy { (_, item) -> Triple(item.link.source, hostOf(item.link.url), item.link.name.takeIf { linkLanguage(it) != null }) }
     for (members in groups.values) {
         val keep = members.filter { it.value.facts?.kind == Kind.MASTER }
             .maxByOrNull { it.value.facts?.heights.orEmpty().size } ?: continue

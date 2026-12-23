@@ -31,6 +31,14 @@ class LinkFoldingTest {
     }
 
     @Test
+    fun `a German and an English version on the same host stay apart`() {
+        val items = listOf("Deutsch", "Englisch").map {
+            Item(link("https://cdn.example/$it.m3u8", 400, "Voe").copy(name = "Voe [$it]"), LinkFacts(Kind.MASTER, heights = listOf(1080, 720)))
+        }
+        assertEquals(urls(items), urls(fold(items, false)))
+    }
+
+    @Test
     fun `keeping variants changes nothing`() {
         assertEquals(urls(megakino), urls(fold(megakino, true)))
     }
