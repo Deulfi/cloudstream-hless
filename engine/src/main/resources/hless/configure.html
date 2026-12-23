@@ -79,7 +79,7 @@
   <section>
     <h2>Providers</h2>
     <label class="check"><input type="checkbox" id="smart"> Order providers by how often they find something</label>
-    <p class="hint">On: providers that usually find titles are searched first and waited for, the ones that never do run last; your order below only breaks ties. Off: they are searched exactly in the order shown. Use the checkbox to ask a provider at all, ☆ to list its streams first.</p>
+    <p class="hint">When this is on, the providers that find something most often are searched first, and Hless does not wait for those that never do. Your own order only decides between equals. When it is off, providers are searched in the order shown. Unchecked providers are not searched. ☆ lists a provider's streams first.</p>
     <div class="row">
       <input type="text" id="pf-text" placeholder="Filter by name" aria-label="Filter providers by name" size="16">
       <select id="pf-lang" aria-label="Filter by language"></select>
@@ -101,7 +101,7 @@
   <section>
     <details id="hosters-box">
       <summary>Hosters</summary>
-      <p class="hint">Switch off hosters that do not work for you. A stream from an unchecked hoster is left out.</p>
+      <p class="hint">Uncheck hosters that do not work for you. Their streams are not listed.</p>
       <ul class="list" id="hosters"></ul>
     </details>
   </section>
@@ -118,7 +118,7 @@
     <div class="row"><label for="perProv">Per provider</label><input type="number" id="perProv" min="1" max="20"></div>
     <div class="row"><label for="total">In total</label><input type="number" id="total" min="1" max="100"></div>
     <div class="row"><label for="wait">Wait for slow providers</label><select id="wait"></select></div>
-    <p class="hint">Shorter: the list comes sooner with fewer streams; open the title again for the rest. Longer: fewer reopens, more waiting.</p>
+    <p class="hint">With a shorter wait, the list comes sooner but can have fewer streams. Open the title again to see the rest.</p>
   </section>
 
   <section>
