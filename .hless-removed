@@ -1,5 +1,6 @@
 .github/FUNDING.yml
 .github/ISSUE_TEMPLATE
+.github/actions
 .github/dependabot.yml
 .github/pull_request_template.md
 .github/workflows/dependabot-auto-merge.yml
@@ -40,8 +41,12 @@ docs/adr/0020-merged-library-titles.md
 docs/adr/0021-library-pages.md
 docs/adr/0022-live-playback.md
 docs/adr/0023-delete-cloudstream.md
+docs/adr/0024-shot-gallery.md
+docs/adr/0025-custom-posters.md
+docs/adr/0026-local-mcp-server.md
 docs/archive
 docs/help
+docs/mcp-api.md
 docs/qa-ui-checklist.md
 docs/screenshots
 run.sh

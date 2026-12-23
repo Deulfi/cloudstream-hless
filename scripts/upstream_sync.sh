@@ -29,6 +29,9 @@ while IFS= read -r p; do
   rm -rf -- "$p"
 done < .hless-removed
 
+# The one file of upstream's app that the engine needs: its build reads the version from it.
+git checkout upstream/main -- client/project.yml
+
 while IFS= read -r p; do
   [ -n "$p" ] || continue
   git checkout --ours -- "$p" 2>/dev/null || true
