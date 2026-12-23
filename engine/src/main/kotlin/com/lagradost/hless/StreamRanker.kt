@@ -112,7 +112,7 @@ private fun firstIndex(name: String, first: List<String>): Int {
     return if (index >= 0) index else first.size
 }
 
-private fun langIndex(language: String?, langs: List<String>): Int {
+internal fun langIndex(language: String?, langs: List<String>): Int {
     val code = languageCode(language) ?: return langs.size
     val index = langs.indexOfFirst { languageCode(it) == code }
     return if (index >= 0) index else langs.size

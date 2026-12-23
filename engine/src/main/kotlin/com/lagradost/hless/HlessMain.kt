@@ -19,6 +19,7 @@ fun main() {
     val token = ByteArray(32)
         .also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }
+    dropOldTranslations()
     startEngine(token)
     IdleMemory.start()
     Runtime.getRuntime().addShutdownHook(Thread({ HlessStores.flush() }, "hless-shutdown"))

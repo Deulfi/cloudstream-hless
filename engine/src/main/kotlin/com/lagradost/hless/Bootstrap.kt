@@ -1,7 +1,26 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.CloudDirs
 import com.lagradost.macos.models.RepoPluginDto
 import kotlinx.coroutines.delay
+import java.io.File
+
+/**
+ * Lets the engine translate all installed extensions (Android to Java code) again after an update of
+ * hless; call it before the engine starts. The engine keeps a translation until its own marker
+ * changes, which an update of dex2jar alone does not do: extensions kept the errors of dex2jar 2.4.38
+ * for good, and Huhu found nothing.
+ */
+internal fun dropOldTranslations(home: File = CloudDirs.home, version: String = ADDON_VERSION) {
+    val madeBy = File(home, "hless/translated-by")
+    if (runCatching { madeBy.readText() }.getOrNull() == version) return
+    val old = File(home, "cache/plugins").listFiles { file -> file.isFile }.orEmpty()
+    if (old.count { !it.delete() } > 0) return // tried again at the next start
+    runCatching {
+        madeBy.parentFile.mkdirs()
+        madeBy.writeText(version)
+    }
+}
 
 /**
  * Syncs the configured repositories and installs the configured plugins, so

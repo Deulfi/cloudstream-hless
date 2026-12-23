@@ -181,8 +181,9 @@ class StreamServiceImpl(
     /**
      * The order in which providers are started, which is the order in which they search:
      * smart (default) puts the ones that usually find something first, then the unknown
-     * ones, then the ones that never did; within a class, those with more hits come first and
-     * then the person's order. Not smart: exactly the person's order (then the engine's).
+     * ones, then the ones that never did; within a class, the first language comes first, then
+     * those with more hits, then the person's order. Not smart: exactly the person's order
+     * (then the engine's).
      */
     private fun order(providers: List<ProviderInfoDto>, rank: RankSettings): List<Pair<ProviderInfoDto, Usefulness>> {
         val position = rank.order.withIndex().associate { it.value.lowercase() to it.index }
@@ -199,6 +200,7 @@ class StreamServiceImpl(
         return providers.map { it to usefulness(it) }.sortedWith(
             compareBy(
                 { it.second.ordinal },
+                { if (rank.smart) langIndex(it.first.language, rank.langs) else 0 },
                 { -(hits[it.first.name] ?: 0) },
                 { position[it.first.name.lowercase()] ?: Int.MAX_VALUE },
             ),

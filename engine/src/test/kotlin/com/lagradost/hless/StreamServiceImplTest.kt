@@ -605,6 +605,17 @@ class StreamServiceImplTest {
     }
 
     @Test
+    fun `providers in the first language search before the others that are as useful`() = runBlocking {
+        val stats = freshStats()
+        settle(stats, "en8", SearchOutcome.HIT)
+        val providers = (1..8).map { provider("en$it") } + (1..4).map { provider("de$it").copy(language = "de") }
+        val fake = FakeClient(providers = providers, searchDelayMs = providers.associate { it.name to 300L })
+        val service = service(fake, deadlineMs = 5_000, minWaitMs = 100, quietMs = 100, stats = stats)
+        service.streams("movie", "tt0000044", Settings(rank = RankSettings(langs = listOf("DE", "EN"))))
+        assertEquals(listOf("en8", "de1", "de2", "de3", "de4", "en1"), fake.searches.toList().take(6).map { it.first })
+    }
+
+    @Test
     fun `providers in a language that was not picked search last and are not waited for`() = runBlocking {
         val tamil = provider("tamil").copy(language = "ta")
         val fake = FakeClient(

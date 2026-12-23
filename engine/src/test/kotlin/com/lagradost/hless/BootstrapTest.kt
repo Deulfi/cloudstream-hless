@@ -3,6 +3,9 @@ package com.lagradost.hless
 import com.lagradost.macos.models.RepoPluginDto
 import com.lagradost.macos.models.RepositoryDto
 import kotlinx.coroutines.runBlocking
+import java.io.File
+import kotlin.io.path.createTempDirectory
+import kotlin.io.path.createTempFile
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -17,6 +20,24 @@ class BootstrapTest {
             repositoryUrl = "https://example.org/repo",
             installationId = if (installed) "inst" else null,
         )
+
+    @Test
+    fun `a new version has the extensions translated again, the same one keeps the translations`() {
+        val home = createTempDirectory("hless-bootstrap").toFile()
+        val translation = File(home, "cache/plugins/a.jar").apply { parentFile.mkdirs() }
+        fun keptAt(version: String): Boolean {
+            translation.writeText("translated")
+            dropOldTranslations(home, version)
+            return translation.exists()
+        }
+        // The first is an update from a version that did not write down its own.
+        assertEquals(listOf(false, true, false, true), listOf("1", "1", "2", "2").map(::keptAt))
+    }
+
+    @Test
+    fun `a data folder that cannot be written does not stop the start`() {
+        dropOldTranslations(createTempFile("hless-bootstrap").toFile(), "1")
+    }
 
     @Test
     fun `star selects all`() {
