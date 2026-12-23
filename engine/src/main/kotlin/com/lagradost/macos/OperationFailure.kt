@@ -83,8 +83,31 @@ internal object OperationFailures {
             retryable = code in RETRYABLE || remote?.status?.let { it == 429 || it >= 500 } == true,
             installationId = provider?.sourcePlugin, providerId = providerId,
             redactedCause = symbol ?: (if (code == "tls_failure") tlsCause(causes) else null) ?: thrown.javaClass.simpleName.take(80),
-            remoteStatus = remote?.status, elapsedMs = elapsedMs.coerceAtLeast(0)), thrown)
+            remoteStatus = remote?.status, elapsedMs = elapsedMs.coerceAtLeast(0),
+            redactedDetail = if (linkage != null) null else redactedDetail(causes)), thrown)
     }
+
+    /**
+     * The first message down the cause chain, for diagnosing a broken
+     * extension: credentials, URL queries and websites removed as in the
+     * engine log ([DiagnosticsExport.redactLogText]), control characters
+     * dropped, one line, bounded. Null when no cause has a message.
+     */
+    internal fun redactedDetail(causes: List<Throwable>): String? {
+        val message = causes.firstNotNullOfOrNull { it.message?.takeIf(String::isNotBlank) } ?: return null
+        return sanitizedLine(message.take(2_000), MAX_DETAIL_CHARS)
+    }
+
+    /** [text] redacted like a log line, on one line, without control characters, at most [limit] characters. */
+    internal fun sanitizedLine(text: String, limit: Int): String? {
+        val redacted = DiagnosticsExport.redactLogText(text)
+            .map { if (it == '\n' || it == '\r' || it == '\t') ' ' else it }
+            .filter { !it.isISOControl() && Character.getType(it) != Character.FORMAT.toInt() }
+            .joinToString("").trim()
+        return redacted.take(limit).ifEmpty { null }
+    }
+
+    private const val MAX_DETAIL_CHARS = 300
 
     /**
      * ENG-13: what a TLS failure was, for logs and diagnostics, never the
@@ -209,4 +232,14 @@ internal object OperationBudget {
     const val DEFAULT_MS = 120_000L
     const val WORKER_MARGIN_MS = 2_000L
     fun forHint(hint: Long?): Long = (hint ?: DEFAULT_MS).coerceIn(5_000L, 480_000L)
+
+    /**
+     * A search's budget when the extension names none. Results stream in as
+     * each extension answers, but one that never answers held a search slot
+     * and the search's end for two minutes; extensions that need longer
+     * still say so themselves.
+     */
+    const val SEARCH_DEFAULT_MS = 20_000L
+
+    fun forSearch(hint: Long?): Long = forHint(hint ?: SEARCH_DEFAULT_MS)
 }

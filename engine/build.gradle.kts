@@ -11,7 +11,7 @@ plugins {
 }
 
 val ktorVersion = libs.versions.ktor.get()
-val okhttpVersion = "5.3.2"
+val okhttpVersion = "5.5.1"
 
 // What is packed into daemon.jar is locked (gradle.lockfile). A dependency
 // that resolves to another version fails the build until the lock is updated
@@ -150,6 +150,35 @@ val writeRuntimeFixtureClasspath = tasks.register("writeRuntimeFixtureClasspath"
     doLast { output.get().asFile.apply { parentFile.mkdirs(); writeText(paths.get().joinToString("\n") + "\n") } }
 }
 
+/**
+ * The engine reports the app's release version. The release flow bumps only
+ * MARKETING_VERSION in client/project.yml, so that is read here and compiled
+ * into EngineRelease.VERSION; a hand-kept copy fell behind once already.
+ */
+val releaseVersion: String = Regex("""(?m)^\s*MARKETING_VERSION:\s*"([^"]+)"""")
+    .find(rootProject.file("client/project.yml").readText())?.groupValues?.get(1)
+    ?: error("client/project.yml has no MARKETING_VERSION")
+
+val generateEngineRelease = tasks.register("generateEngineRelease") {
+    val version = releaseVersion
+    val output = layout.buildDirectory.dir("generated/engineRelease/kotlin")
+    inputs.property("version", version)
+    outputs.dir(output)
+    doLast {
+        val file = output.get().file("com/lagradost/macos/models/EngineRelease.kt").asFile
+        file.parentFile.mkdirs()
+        file.writeText(
+            "package com.lagradost.macos.models\n\n" +
+                "/** Generated from client/project.yml by :engine:generateEngineRelease. */\n" +
+                "object EngineRelease {\n    const val VERSION: String = \"$version\"\n}\n",
+        )
+    }
+}
+
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir(generateEngineRelease)
+}
+
 /** Self-contained daemon.jar consumed by the macOS client's bundled runtime. */
 tasks.jar {
     manifest {
@@ -175,10 +204,8 @@ val sbom = tasks.register("sbom") {
     // Configuration-cache safe: capture a provider of resolved artifacts, not the configuration.
     val resolved = configurations.runtimeClasspath.flatMap { it.incoming.artifacts.resolvedArtifacts }
     val output = layout.buildDirectory.file("sbom/daemon.cdx.json")
-    // Single source of truth: HealthDto.DAEMON_VERSION.
-    val componentVersion = Regex("""DAEMON_VERSION: String = "([^"]+)"""")
-        .find(file("src/main/kotlin/com/lagradost/macos/models/EngineDtos.kt").readText())?.groupValues?.get(1)
-        ?: error("HealthDto.DAEMON_VERSION is missing")
+    // Same source as HealthDto.DAEMON_VERSION: the release version.
+    val componentVersion = releaseVersion
     inputs.files(configurations.runtimeClasspath)
     inputs.property("componentVersion", componentVersion)
     outputs.file(output)

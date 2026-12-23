@@ -64,6 +64,8 @@ internal class WorkerHandle(
     private val callers = java.util.concurrent.atomic.AtomicInteger()
     val awaitingOrActiveCalls: Int get() = callers.get()
     @Volatile private var client: WorkerClient? = null
+    /** The stderr tail of the last worker that exited, so a crash can still be diagnosed. */
+    @Volatile private var exitedStderr: List<String> = emptyList()
     @Volatile var retired = false
         private set
     @Volatile var initResult: InitResult? = null
@@ -74,6 +76,9 @@ internal class WorkerHandle(
     val activeCalls: Int get() = client?.activeCalls ?: 0
     val lastUsed: Long get() = client?.lastUsed ?: 0L
     val pid: Long? get() = client?.takeIf { it.alive }?.pid
+
+    /** The running worker's last stderr lines, else those of the last one that exited; redacted. */
+    fun recentStderr(): List<String> = client?.recentStderr()?.takeIf { it.isNotEmpty() } ?: exitedStderr
 
     /** Starts are shared and run outside any caller's scope, so a caller's own
      * deadline never cancels (and kills) a worker that is still loading. */
@@ -111,6 +116,7 @@ internal class WorkerHandle(
             val slot = WorkerPool.admit(this, if (waitForCapacity) WorkerPool.capacityWaitMs else 0L).also { reservation = it }
             val admitted = System.nanoTime()
             val home = homePreparation?.invoke() ?: prepareHome()
+            val prepared = System.nanoTime()
             currentCoroutineContext().ensureActive()
             check(!retired) { "This extension version was replaced or removed." }
             val worker = WorkerClient(record.id, workerCommand(home, artifact), launcher.workingDirectory(home), launcher.environment(home),
@@ -122,6 +128,7 @@ internal class WorkerHandle(
                 onExit = { exited, expected, reason ->
                     // Its WebViews end with the process that drove them.
                     com.lagradost.macos.WebViewSessionBridge.release(record.id)
+                    exitedStderr = exited.recentStderr()
                     synchronized(lifecycleLock) { if (client === exited) client = null }
                     WorkerPool.release(slot)
                     if (exited.outOfMemory) WorkerPool.raiseHeap(record.id)
@@ -131,8 +138,10 @@ internal class WorkerHandle(
             check(WorkerPool.attach(slot, worker)) { "The extension startup was stopped." }
             val request = InitRequest(record, artifact.canonicalPath, reuseTranslation || record.jarHashes.isNotEmpty(),
                 NetworkSetup.current, ProviderOverrides.workerConfig(record.id), egress = WorkerEgressProxy.active.settings)
+            val spawned = System.nanoTime()
             val result = FrameCodec.json.decodeFromJsonElement(InitResult.serializer(),
                 worker.call(Op.INIT, FrameCodec.json.encodeToJsonElement(InitRequest.serializer(), request), INIT_TIMEOUT_MS))
+            val initialized = System.nanoTime()
             validate(result)
             currentCoroutineContext().ensureActive()
             if (result.jarHashes != record.jarHashes) WorkerPool.onTranslation(record.id, record.generation, result.jarHashes)
@@ -147,7 +156,14 @@ internal class WorkerHandle(
             DaemonLog.info("worker.started", mapOf("installation" to record.id, "pid" to worker.pid, "sandboxed" to launcher.sandboxed,
                 // ms: from the request for a worker to its first answer;
                 // waitMs: the part spent waiting for a free slot.
-                "ms" to (now - begun) / 1_000_000, "waitMs" to (admitted - begun) / 1_000_000))
+                "ms" to (now - begun) / 1_000_000, "waitMs" to (admitted - begun) / 1_000_000,
+                // Where the rest went: preparing its home, launching the
+                // process, the INIT call (which waits for the JVM to boot), and
+                // the worker's own account of that call (boot, network,
+                // runtime, load), so a slow start can be traced to its part.
+                "homeMs" to (prepared - admitted) / 1_000_000, "spawnMs" to (spawned - prepared) / 1_000_000,
+                "initMs" to (initialized - spawned) / 1_000_000) +
+                result.phasesMs.entries.associate { (name, ms) -> "${name}Ms" to ms })
             return worker
         } finally {
             if (!published) {
@@ -249,8 +265,23 @@ internal object WorkerPool {
     private val defaultLimits = limitsFor(physicalMemoryBytes)
 
     @Volatile var maxRunning = defaultLimits.first
-    /** With the class archive loaded a worker restarts quickly, so idle ones stop sooner. */
+    /** An idle worker stops after this long; see [keepWarm] for the recent ones. */
     @Volatile var idleStopMs = 5 * 60_000L
+    /**
+     * The most recently used workers stay this long instead: a worker's cold
+     * start costs about 9 s even with the class archive (13 Dec log), and the
+     * extensions just used are the ones a user comes back to. The rest still
+     * stop after [idleStopMs], and the memory checks apply to all of them.
+     */
+    @Volatile var warmIdleStopMs = DEFAULT_WARM_IDLE_STOP_MS
+    /**
+     * The best-ranked extensions (WorkerWarmth: use, library titles, recency)
+     * stay running this long when idle, and are started ahead.
+     */
+    const val DEFAULT_WARM_IDLE_STOP_MS = 3 * 60 * 60_000L
+    /** How many of the best-ranked workers [warmIdleStopMs] covers, by this Mac's memory. */
+    @Volatile var keepWarm = WorkerWarmth.keepWarmCount(physicalMemoryBytes, defaultLimits.first)
+    const val DEFAULT_KEEP_WARM = 2
     /**
      * An idle worker whose resident memory has grown past this is restarted
      * (Remediation 5.2): long sessions with many loaded classes and caches
@@ -284,6 +315,19 @@ internal object WorkerPool {
             else -> 8 to 4
         }
     }
+
+    /** Current worker-pool budget and usage for diagnostics and MCP clients. */
+    fun limitsSnapshot(): com.lagradost.macos.models.WorkerLimitsDto =
+        com.lagradost.macos.models.WorkerLimitsDto(
+            maxRunning = maxRunning,
+            overflow = overflow,
+            runningWorkers = runningCount(),
+            keepWarm = keepWarm,
+            physicalMemoryBytes = physicalMemoryBytes,
+            maxIdleResidentBytes = maxIdleResidentBytes,
+            idleStopMs = idleStopMs,
+            warmIdleStopMs = warmIdleStopMs,
+        )
     /**
      * How long a start may wait for a busy worker to finish before capacity is
      * refused. Kept near the shortest normal operation budget, so search and
@@ -321,6 +365,16 @@ internal object WorkerPool {
     /** Set once the engine begins to exit; worker exits after it are not crashes. */
     @Volatile var shuttingDown = false
         private set
+    val isShuttingDown: Boolean get() = shuttingDown
+
+    /** Whether [installationId]'s worker runs a call, is pinned, or was used within [recentMs]. */
+    fun isInUse(installationId: String, recentMs: Long, now: Long = System.currentTimeMillis()): Boolean = synchronized(poolLock) {
+        reservations.values.any { slot ->
+            slot.handle.record.id == installationId && slot.state != State.RELEASED &&
+                (slot.calls > 0 || isPinned(slot.handle, now) || now - (slot.client?.lastUsed ?: 0L) < recentMs)
+        }
+    }
+
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
@@ -564,8 +618,12 @@ internal object WorkerPool {
             if (bytes > maxIdleResidentBytes) slot to bytes else null
         }.toMap()
         val victims = synchronized(poolLock) {
+            val running = reservations.values.filter { it.state == State.RUNNING && it.client != null }
+            val warm = WorkerWarmth.ranked(running.map { it.handle }, now).take(keepWarm.coerceAtLeast(0)).toSet()
+            val recent = running.filter { it.handle in warm }.toSet()
             reservations.values.filter {
-                idle(it) && (now - (it.client?.lastUsed ?: now) > idleStopMs || it in oversized || it.client?.recycleRequested == true)
+                val limit = if (it in recent) warmIdleStopMs else idleStopMs
+                idle(it) && (now - (it.client?.lastUsed ?: now) > limit || it in oversized || it.client?.recycleRequested == true)
             }
                 .onEach { it.state = State.STOPPING }
         }
@@ -600,13 +658,25 @@ internal object WorkerPool {
 
     /**
      * Engine shutdown: recorded before workers are stopped, so their exits —
-     * however they end — never count towards quarantine.
+     * however they end — never count towards quarantine. With [waitMs], waits
+     * that long in all for the workers to exit and ends any that have not, so
+     * none outlives the engine.
      */
-    fun beginShutdown() {
+    fun beginShutdown(waitMs: Long = 0) {
         shuttingDown = true
         val owned = synchronized(poolLock) { reservations.values.onEach { it.state = State.STOPPING }.toList() }
-        owned.forEach { it.client?.stop() }
+        val clients = owned.mapNotNull { it.client }
+        clients.forEach { it.stop() }
+        if (waitMs <= 0 || clients.isEmpty()) return
+        val started = System.nanoTime()
+        val deadline = started + waitMs * 1_000_000
+        val forced = clients.count { !it.awaitExit(maxOf(0L, (deadline - System.nanoTime()) / 1_000_000)) }
+        DaemonLog.info("worker.pool_stopped", mapOf("workers" to clients.size, "forced" to forced,
+            "ms" to (System.nanoTime() - started) / 1_000_000))
     }
+
+    /** How long engine shutdown waits for workers to finish their own shutdown. */
+    const val SHUTDOWN_WAIT_MS = 1_500L
 
     /** Installations whose worker ran out of memory this session: they restart with [WorkerLauncher.RAISED_HEAP_MB] (W2). */
     private val raisedHeap = ConcurrentHashMap.newKeySet<String>()
@@ -648,6 +718,10 @@ internal object WorkerPool {
         maxRunning = 8
         overflow = 4
         idleStopMs = 5 * 60_000L
+        warmIdleStopMs = 20 * 60_000L
+        WorkerWarmth.resetForTest()
+        // Tests that idle-stop by [idleStopMs] keep nothing warm; one test sets it.
+        keepWarm = 0
         capacityWaitMs = DEFAULT_CAPACITY_WAIT_MS
         maxIdleResidentBytes = DEFAULT_MAX_IDLE_RESIDENT_BYTES
         residentBytes = ::processResidentBytes
@@ -696,8 +770,16 @@ internal class RemoteProvider(val handle: WorkerHandle, private val descriptor: 
         return payload.results?.take(MAX_RESULTS)?.map(::clean)
     }
 
-    suspend fun remoteHome(page: Int, timeoutMs: Long): HomePageDto {
-        val home = handle.call(Op.HOME, json(HomeRequest(name, page)), HomePageDto.serializer(), timeoutMs)
+    suspend fun remoteHome(page: Int, timeoutMs: Long, onShelf: ((com.lagradost.macos.models.HomeShelfDto) -> Unit)? = null): HomePageDto {
+        val home = handle.call(Op.HOME, json(HomeRequest(name, page)), HomePageDto.serializer(), timeoutMs) { element ->
+            val shelf = runCatching { FrameCodec.json.decodeFromJsonElement(com.lagradost.macos.models.HomeShelfDto.serializer(), element) }.getOrNull()
+            if (onShelf != null && shelf != null && shelf.index in 0 until MAX_SHELVES) {
+                val trimmed = shelf.copy(lists = shelf.lists.take(MAX_SHELVES).map { list -> list.copy(items = list.items.take(MAX_SHELF_ITEMS).map(::clean)) })
+                // A failure past this point is the listener's, never the
+                // extension's: the reader stops a worker whose events throw.
+                runCatching { onShelf(trimmed) }
+            }
+        }
         return home.copy(provider = name, providerId = providerId, page = page,
             lists = home.lists.take(MAX_SHELVES).map { list -> list.copy(items = list.items.take(MAX_SHELF_ITEMS).map(::clean)) },
             failedSections = home.failedSections.take(MAX_SHELVES).map { it.take(MAX_SECTION_NAME) })

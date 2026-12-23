@@ -111,7 +111,9 @@ internal object WorkerMain {
             }
             Op.HOME -> handle(frame) {
                 val request = decode<HomeRequest>(frame.payload)
-                val home = ProviderExecutor.loadHome(provider(request.provider), request.page)
+                val home = ProviderExecutor.loadHome(provider(request.provider), request.page) { shelf ->
+                    send(Frame(frame.id, Op.EVENT, FrameCodec.json.encodeToJsonElement(com.lagradost.macos.models.HomeShelfDto.serializer(), shelf)))
+                }
                 reply(frame.id, com.lagradost.macos.models.HomePageDto.serializer(), home.copy(failures = home.failures.map { unresolved(frame.id, it) }))
             }
             Op.DETAILS -> handle(frame) {
@@ -206,12 +208,28 @@ internal object WorkerMain {
 
     private fun init(request: InitRequest): InitResult {
         check(installationId.isEmpty() && providers.isEmpty()) { "Worker already initialized" }
+        val phases = linkedMapOf<String, Long>()
+        var mark = System.nanoTime()
+        fun phase(name: String) {
+            val now = System.nanoTime()
+            phases[name] = (now - mark) / 1_000_000
+            mark = now
+        }
+        // From the JVM starting to INIT arriving. The JVM's own clock: the
+        // process table (ProcessHandle.info) is closed to the sandbox.
+        runCatching { java.lang.management.ManagementFactory.getRuntimeMXBean().uptime }
+            .onSuccess { phases["boot"] = it.coerceAtLeast(0) }
         // Before any client is built: every connection goes through the engine's egress proxy.
         request.egress?.let(WorkerEgress::install)
+        phase("egress")
         // The roots the Mac trusts, from the one file the sandbox lets it read.
         com.lagradost.macos.SystemTrust.install(System.getProperty(com.lagradost.macos.SystemTrust.ANCHORS_PROPERTY))
-        NetworkSetup.apply(request.network)
+        phase("trust")
+        // Each step of the client build is timed on its own, so a slow one shows by name in `worker.started`.
+        NetworkSetup.apply(request.network, ::phase)
+        phase("network")
         ProviderRuntimeBootstrap.initialize()
+        phase("runtime")
         val prepared = PluginBridge.prepare(request.record, File(request.artifactPath), request.reuseTranslation)
         PluginBridge.publish(prepared)
         installationId = request.record.id
@@ -226,6 +244,7 @@ internal object WorkerMain {
             unsupportedFeatures = prepared.unsupportedFeatures,
             compatibility = prepared.compatibility,
             extractors = prepared.extractors.map(WorkerDescriptors::extractor),
+            phasesMs = phases.also { phase("load") },
         )
     }
 

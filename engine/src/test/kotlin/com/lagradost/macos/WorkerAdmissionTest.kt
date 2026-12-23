@@ -188,6 +188,37 @@ class WorkerAdmissionTest {
         until { !alive(1) }
     }
 
+    @Test fun `the most recently used worker stays warm longer, the others stop as before`() = runBlocking<Unit> {
+        WorkerPool.keepWarm = 1
+        allow(1); allow(2)
+        val older = handle(1)
+        older.ensure()
+        delay(20)
+        val recent = handle(2)
+        recent.ensure()
+        WorkerPool.residentBytes = { pids -> pids.associateWith { 1L } }
+        val pastIdleStop = System.currentTimeMillis() + WorkerPool.idleStopMs + 60_000
+        assertEquals(listOf(older.installationId), WorkerPool.reapIdle(pastIdleStop), "only the older one stops")
+        assertTrue(alive(2), "the one just used stays")
+        val pastWarm = System.currentTimeMillis() + WorkerPool.warmIdleStopMs + 60_000
+        assertEquals(listOf(recent.installationId), WorkerPool.reapIdle(pastWarm), "and stops after the longer wait")
+        until { !alive(1) && !alive(2) }
+    }
+
+    @Test fun `an extension counts as in use while recently used or pinned, which holds its automatic update`() = runBlocking<Unit> {
+        allow(1)
+        val used = handle(1)
+        used.ensure()
+        val id = used.installationId
+        assertTrue(WorkerPool.isInUse(id, recentMs = 15 * 60_000L), "just started and used")
+        val later = System.currentTimeMillis() + 16 * 60_000L
+        assertFalse(WorkerPool.isInUse(id, recentMs = 15 * 60_000L, now = later), "idle past the window")
+        val pin = assertNotNull(WorkerPool.pin(used, now = later - 60_000L))
+        assertTrue(WorkerPool.isInUse(id, recentMs = 15 * 60_000L, now = later), "kept for the player")
+        WorkerPool.unpin(pin)
+        assertFalse(WorkerPool.isInUse("not-installed", recentMs = 15 * 60_000L))
+    }
+
     @Test fun `warming starts a worker in the background once, and never a retired one (PERF-02)`() = runBlocking<Unit> {
         val home = handle(1)
         assertTrue(WorkerPool.warm(home), "a stopped worker is started")
