@@ -18,6 +18,9 @@ jobs:
   sync:
     name: Merge upstream
     runs-on: ubuntu-latest
+    env:
+      # The sync script adds the git remote "upstream", which gh would otherwise pick as its repository.
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,16 +69,18 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           gh workflow run ci.yml --ref main
       - name: Open issue on conflict
-        if: steps.sync.outputs.status == '2' || (steps.sync.outputs.status == '0' && steps.build.outcome == 'failure')
+        # !cancelled(): a condition without a status function skips the step once Build has failed.
+        if: ${{ !cancelled() && (steps.sync.outputs.status != '0' || steps.build.outcome == 'failure') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          open="$(gh issue list --search 'in:title:"Upstream merge needs attention" is:open' --json number | wc -l)"
+          open="$(gh issue list --search '"Upstream merge needs attention" in:title' --json number --jq length)"
           if [ "${open}" -gt 0 ]; then
             echo "An open issue with that title already exists; not duplicating it."
           else
             log=sync.log
             [ -f build.log ] && log=build.log
-            gh issue create --title "Upstream merge needs attention" --body-file "${log}"
+            # An issue takes at most 65536 characters, and a test log is far longer.
+            tail -c 60000 "${log}" | gh issue create --title "Upstream merge needs attention" --body-file -
           fi
           exit 1
