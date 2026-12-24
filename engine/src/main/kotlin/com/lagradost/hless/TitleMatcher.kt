@@ -4,12 +4,14 @@ import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.EpisodeDto
 import com.lagradost.macos.models.SearchResultDto
 import me.xdrop.fuzzywuzzy.FuzzySearch
+import java.text.Normalizer
 import kotlin.math.abs
 
-/** Lowercase, drop a trailing ` (2019)` / ` [2019]`, `&` -> `and`, keep letters and digits. */
+/** Lowercase, drop a trailing ` (2019)` / ` [2019]`, `&` -> `and`, keep letters and digits, without accents. */
 fun normalize(title: String): String {
     val withoutYear = TRAILING_YEAR.replace(title.lowercase(), "")
-    return withoutYear.replace("&", "and").filter { it.isLetterOrDigit() }
+    // NFD writes "ō" as an "o" and an accent, which is no letter.
+    return Normalizer.normalize(withoutYear.replace("&", "and"), Normalizer.Form.NFD).filter { it.isLetterOrDigit() }
 }
 
 /** The engine's types that may serve a Stremio type. */
@@ -27,25 +29,30 @@ fun wantedKitsuTypes(episode: Int?): Set<String> =
     if (episode == null) setOf("AnimeMovie", "Movie", "Anime", "OVA")
     else setOf("Anime", "OVA", "TvSeries", "Cartoon")
 
-/** The search result that is the title, or null when none is close enough; of two equally close ones, the first. */
-fun pickMatch(info: TitleInfo, wanted: Set<String>, results: List<SearchResultDto>): SearchResultDto? =
-    results.map { it to score(info, wanted, it) }
-        .filter { (_, score) -> score >= 60 }
-        .maxByOrNull { (_, score) -> score }
-        ?.first
+/**
+ * The search results closest to the title, equally close ones in the site's order; none when none is close enough.
+ * With [nearNeedsYear] a name that is only nearly the same counts only when both years are known, except for
+ * anime, whose names are written in more than one way ("Haikyuu", "Haikyu").
+ */
+fun pickMatches(info: TitleInfo, wanted: Set<String>, results: List<SearchResultDto>, nearNeedsYear: Boolean): List<SearchResultDto> {
+    val scored = results.map { it to score(info, wanted, it, nearNeedsYear) }.filter { (_, score) -> score >= 60 }
+    val best = scored.maxOfOrNull { (_, score) -> score }
+    return scored.filter { (_, score) -> score == best }.map { it.first }
+}
 
 /**
  * The name counts 70 points when it is the same after [normalize] and 55 when it is nearly the same,
  * a wanted type 15, the same year 15, the year before or after 5, any other year -40.
  */
-private fun score(info: TitleInfo, wanted: Set<String>, result: SearchResultDto): Int {
+private fun score(info: TitleInfo, wanted: Set<String>, result: SearchResultDto, nearNeedsYear: Boolean): Int {
     // Some sites give the year only in the name: "Violent Night 2-Eine tödliche Bescherung (2026) Film" (Kinoger).
-    val year = result.year ?: TRAILING_YEAR.find(result.name)?.groupValues?.get(1)?.toInt()
+    val year = realYear(result.year) ?: TRAILING_YEAR.find(result.name)?.groupValues?.get(1)?.toInt()
     val sameYear = year != null && year == info.year
     // Some searches call every result a series (Kinoger) and tell only on the title's page: another
     // type counts in the same year, for less.
     val typeOk = result.type in wanted
     if (!typeOk && !sameYear) return 0
+    val nearCounts = !nearNeedsYear || result.type in kitsuProviderTypes || year != null && info.year != null
     val name = normalize(result.name)
     val nameScore = info.names.maxOf {
         val target = normalize(it)
@@ -54,7 +61,7 @@ private fun score(info: TitleInfo, wanted: Set<String>, result: SearchResultDto)
             // Similar spelling counts only when the numbers agree: "spiderman" is
             // 94% of "spiderman2", and a sequel is a different film. A sequel comes out in
             // another year, though, so the same year on both sides lets the numbers differ.
-            (sameYear || digitsOf(name) == digitsOf(target)) && FuzzySearch.ratio(name, target) >= 92 -> 55
+            nearCounts && (sameYear || digitsOf(name) == digitsOf(target)) && FuzzySearch.ratio(name, target) >= 92 -> 55
             else -> 0
         }
     }
@@ -119,9 +126,14 @@ fun listsParts(info: TitleInfo, results: List<SearchResultDto>): Boolean =
     // No year check: a season's entry often carries that season's year.
     results.any { result -> partOf(result.name)?.let { isTitle(info, it.title) } == true }
 
-/** Both years known and two or more apart. An impossible year (0, or Kellerkino's "19991999") counts as unknown. */
-internal fun isAnotherYear(found: Int?, wanted: Int?): Boolean =
-    found != null && wanted != null && found in 1880..2100 && abs(found - wanted) >= 2
+/** Both years known and two or more apart. */
+internal fun isAnotherYear(found: Int?, wanted: Int?): Boolean {
+    val year = realYear(found)
+    return year != null && wanted != null && abs(year - wanted) >= 2
+}
+
+/** The year a site gives, null for an impossible one such as 0. Kellerkino writes "19991999" for 1999. */
+private fun realYear(year: Int?): Int? = year?.toString()?.take(4)?.toInt()?.takeIf { it in 1880..2100 }
 
 /** Of the versions of one episode the one with this [audio], else one that does not say, else any. */
 private fun List<EpisodeDto>.withAudio(audio: String = "sub"): EpisodeDto? =

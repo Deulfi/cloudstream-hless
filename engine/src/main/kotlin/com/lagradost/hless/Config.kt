@@ -5,13 +5,13 @@ class ConfigValues(private val env: Map<String, String>) {
     val port: Int = int("HLESS_PORT", 7000)
     val enginePort: Int = int("HLESS_ENGINE_PORT", 17171)
     val secret: String? = text("HLESS_SECRET")
-    val publicUrl: String? = text("HLESS_PUBLIC_URL")?.removeSuffix("/")
+    val publicUrl: String? = url("HLESS_PUBLIC_URL")
     /** The name Stremio shows, e.g. "Hless - dev" for a second install. */
     val addonName: String = text("HLESS_NAME") ?: "Hless"
     val repos: List<String> = list("HLESS_REPOS").map { it.removeSuffix("/") }
     val plugins: List<String> = list("HLESS_PLUGINS", listOf("*"))
     val deadlineMs: Long = long("HLESS_DEADLINE_MS", 15_000)
-    val mediaflowUrl: String? = text("HLESS_MEDIAFLOW_URL")?.removeSuffix("/")
+    val mediaflowUrl: String? = url("HLESS_MEDIAFLOW_URL")
     val mediaflowPassword: String? = text("HLESS_MEDIAFLOW_PASSWORD")
     val tmdbKey: String? = text("HLESS_TMDB_KEY")
     val langs: List<String> = list("HLESS_LANGS").mapNotNull(::languageCode).distinct()
@@ -22,7 +22,7 @@ class ConfigValues(private val env: Map<String, String>) {
     val providersAllow: List<String> = list("HLESS_PROVIDERS_ALLOW")
     val providersFirst: List<String> = list("HLESS_PROVIDERS_FIRST")
     val animeAudio: String = text("HLESS_ANIME_AUDIO") ?: "sub"
-    val solverUrl: String? = text("HLESS_SOLVER_URL")?.removeSuffix("/")
+    val solverUrl: String? = url("HLESS_SOLVER_URL")
     val solverTimeoutMs: Long = long("HLESS_SOLVER_TIMEOUT_MS", 60_000)
     val solverCooldownMs: Long = long("HLESS_SOLVER_COOLDOWN_MS", 600_000)
     /** 0 = ask the solver how many it can run at once (its /health), else 2. */
@@ -74,6 +74,9 @@ class ConfigValues(private val env: Map<String, String>) {
     }
 
     private fun text(name: String): String? = env[name]?.trim()?.ifEmpty { null }
+
+    /** An address; one without `http://` in front, such as `192.168.1.10:8888`, gets it. */
+    private fun url(name: String): String? = text(name)?.removeSuffix("/")?.let { if ("://" in it) it else "http://$it" }
 
     private fun list(name: String, default: List<String> = emptyList()): List<String> =
         text(name)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: default

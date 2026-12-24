@@ -120,6 +120,12 @@ class StreamRankerTest {
     }
 
     @Test
+    fun `a limit of 0 is none`() {
+        val many = (1..50).map { candidate("n$it", "A", "en", 1080, "https://a/$it") }
+        assertEquals(50, urls(many, RankSettings(maxPerProvider = 0, maxStreams = 0)).size)
+    }
+
+    @Test
     fun `sort modes put their key first`() {
         val deSmall = candidate("1", "Zed", "de", 480, "https://1", size = 100)
         val enBig = candidate("2", "Alpha", "en", 1080, "https://2", size = 500)

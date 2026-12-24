@@ -67,7 +67,7 @@ fun wantsLanguage(language: String?, langs: List<String>): Boolean =
 
 /**
  * Filters by height, sorts, keeps only the best-ranked copy of a URL, and cuts at the
- * limits per provider and in all. Unknown heights sort after known ones and are never
+ * limits per provider and in all (0: none). Unknown heights sort after known ones and are never
  * filtered out.
  */
 fun rank(candidates: List<Candidate>, settings: RankSettings): RankResult {
@@ -95,7 +95,7 @@ fun rank(candidates: List<Candidate>, settings: RankSettings): RankResult {
     val out = ArrayList<StremioStream>()
     for (candidate in sorted) {
         val count = kept[candidate.providerName] ?: 0
-        if (out.size >= settings.maxStreams || count >= settings.maxPerProvider) {
+        if (settings.maxStreams in 1..out.size || settings.maxPerProvider in 1..count) {
             drop(DropReason.OVER_CAP)
             continue
         }

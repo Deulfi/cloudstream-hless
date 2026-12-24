@@ -126,6 +126,62 @@ class ResolverTest {
     }
 
     @Test
+    fun `of films with the same name the one of the right year is found and remembered`() = runBlocking {
+        val films = listOf(1989, 2007, 2020).map { SearchResultDto(name = "Some Movie", url = "https://p/$it", provider = "p", type = "Movie") }
+        val site = SearchClient(films)
+        val client = object : EngineClient by site {
+            override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
+                site.details(providerId, url, timeoutMs).copy(year = url.takeLast(4).toInt())
+        }
+        val cache = cache()
+        repeat(2) { assertEquals("data", resolveData(client, "p", "movie", id, info, cache)) }
+        assertEquals(MatchCache.Entry.Hit("https://p/2020"), cache.lookup("tt1", "p"))
+        assertEquals(1, site.searches.get())
+        assertEquals(4, site.detailsCalls.get())   // all three, then only the right one
+    }
+
+    @Test
+    fun `after any error on a remembered page the next request searches again, as the site may have moved`() = runBlocking {
+        val site = SearchClient(listOf(SearchResultDto(name = "Some Movie", url = "https://new/page", provider = "p", type = "Movie", year = 2020)))
+        val client = object : EngineClient by site {
+            override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
+                if (url == "https://old/page") throw EngineException(502, "network_failure", "no such host")
+                else site.details(providerId, url, timeoutMs)
+        }
+        val cache = cache()
+        cache.store("tt1", "p", "https://old/page")
+        assertFailsWith<EngineException> { resolveData(client, "p", "movie", id, info, cache) }
+        assertEquals("data", resolveData(client, "p", "movie", id, info, cache))
+    }
+
+    @Test
+    fun `waiting for a search place is no sign of a slow site`() = runBlocking {
+        val client = SearchClient(emptyList(), failWith = "timeout")
+        assertFailsWith<ProviderSearchException> {
+            resolveData(client, "p", "movie", id, info.copy(names = listOf("A", "B")), cache(), awaitTurn = { delay(3_200) })
+        }
+        assertEquals(2, client.searches.get())
+    }
+
+    @Test
+    fun `with three languages the names of all three are searched`() = runBlocking {
+        val client = SearchClient(emptyList())
+        assertNull(resolveData(client, "p", "movie", id, info.copy(names = listOf("A", "B", "C", "D")), cache(), maxNames = 3))
+        assertEquals(3, client.searches.get())
+    }
+
+    @Test
+    fun `a series of a nearly equal name is not opened, one by its Kitsu id is`() = runBlocking {
+        val client = SearchClient(listOf(SearchResultDto(name = "The Outsiders", url = "u", provider = "p", type = "TvSeries")))
+        val outsider = TitleInfo(listOf("The Outsider"), 2020)
+        val opened = listOf(StremioId("tt6", 1, 1), StremioId("kitsu:6", episode = 1)).map {
+            resolveData(client, "p", "series", it, outsider, cache())
+            client.detailsCalls.get()
+        }
+        assertEquals(listOf(0, 1), opened)
+    }
+
+    @Test
     fun `an episode listed as its own movie entry is found and remembered per episode`() = runBlocking {
         val results = listOf(
             SearchResultDto(name = "Fallout S01E04", url = "https://p/e4", provider = "p", type = "Movie"),

@@ -5,19 +5,23 @@ import com.lagradost.macos.models.ProviderInfoDto
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.parseQueryString
 import io.ktor.http.withCharset
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.request.path
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondRedirect
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.PathSegmentConstantRouteSelector
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.options
@@ -28,6 +32,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -93,11 +100,14 @@ fun Application.addonModule(
     // Opening the board asks every catalog at once, so browsing gets more room.
     val browseLimit = RateLimiter(rateLimit * 10)
     val prefix = secret?.let { "/$it" }.orEmpty()
+    // The secret as it is: route() would read a "{x}" in it as "anything".
+    fun Route.underSecret(build: Route.() -> Unit) = prefix.split('/').filter { it.isNotEmpty() }
+        .fold(this) { at, part -> at.createChild(PathSegmentConstantRouteSelector(part)) }.build()
     routing {
         // Stremio sends a bare OPTIONS probe before each GET; answer 204 to all.
         options("/{path...}") { call.respond(HttpStatusCode.NoContent) }
         // The bare secret address (no trailing slash) opens the configuration page too.
-        if (prefix.isNotEmpty()) get(prefix) { call.respondRedirect("$prefix/configure") }
+        if (prefix.isNotEmpty()) underSecret { get { call.respondRedirect("$prefix/configure") } }
         // The icon is public and outside the secret prefix: Stremio asks for it without the prefix.
         get("/logo.png") {
             call.cacheControl("public, max-age=86400")
@@ -132,8 +142,7 @@ fun Application.addonModule(
                 if (browseLimit.allow(call.clientAddress(trustedProxies))) call.answer() else call.tooMany()
             }
             browse("/catalog/{type}/{id}.json") { catalogRoute(catalogs, allowed) }
-            browse("/catalog/{type}/{id}/search={q}.json") { catalogRoute(catalogs, allowed, query = parameters["q"]) }
-            browse("/catalog/{type}/{id}/skip={n}.json") { catalogRoute(catalogs, allowed, skip = parameters["n"]?.toIntOrNull()) }
+            browse("/catalog/{type}/{id}/{extra}.json") { catalogRoute(catalogs, allowed) }
             browse("/meta/{type}/{id}.json") { metaRoute(client, allowed) }
             get("/configure") { call.configureRoute() }
             get("/api/providers") {
@@ -170,11 +179,10 @@ fun Application.addonModule(
                 call.respond(serverJson(defaults, server))
             }
         }
-        val mountAll: Route.() -> Unit = {
+        underSecret {
             mount()
             route("/c~{cfg}") { mount() }
         }
-        if (prefix.isEmpty()) mountAll() else route(prefix) { mountAll() }
     }
 }
 
@@ -339,34 +347,33 @@ private fun serverJson(defaults: Settings, server: ServerInfo): JsonObject = bui
     })
 }
 
-/**
- * Catalog: one home page (or the search results) mapped to hless meta
- * items. [skip] picks the home page: 0 -> page 1, 50 -> page 2, and so on.
- */
-private suspend fun ApplicationCall.catalogRoute(
-    catalogs: CatalogCache,
-    allowed: suspend ApplicationCall.(String) -> Boolean,
-    query: String? = null,
-    skip: Int? = null,
-) {
+/** Catalog: one home page (or the search results) mapped to hless meta items. */
+private suspend fun ApplicationCall.catalogRoute(catalogs: CatalogCache, allowed: suspend ApplicationCall.(String) -> Boolean) {
     val type = parameters["type"]
     if (type != "movie" && type != "series") return respond(HttpStatusCode.BadRequest)
     val providerId = HlessId.b64urlDecode(parameters["id"].orEmpty().removePrefix("hless-"))
         ?: return respond(HttpStatusCode.BadRequest)
     if (!allowed(providerId)) return respond(HttpStatusCode.NotFound)
+    // The last part of the address is written like a query string: "search=Tom%20%26%20Jerry&skip=40".
+    val extra = parseQueryString(request.path().substringAfterLast('/').removeSuffix(".json"))
+    val query = extra["search"]
+    /** How many titles the app has already. */
+    val shown = extra["skip"]?.toIntOrNull() ?: 0
+    val wanted = wantedTypes(type)
     val items: List<JsonObject> = try {
-        val results = if (query != null) catalogs.search(providerId, query)
-        else catalogs.home(providerId, page = (skip ?: 0).coerceAtLeast(0) / 50 + 1)
-        results
-            .filter { it.type in wantedTypes(type) }
-            .map {
-                buildJsonObject {
-                    put("id", HlessId(providerId, it.url).encode())
-                    put("type", type)
-                    put("name", it.name)
-                    it.posterUrl?.let { put("poster", it) }
-                }
+        val results = when {
+            query == null -> catalogs.homeAfter(providerId, wanted, shown)
+            shown > 0 -> emptyList()   // a search has a single page
+            else -> catalogs.search(providerId, query).filter { it.type in wanted }
+        }
+        results.map {
+            buildJsonObject {
+                put("id", HlessId(providerId, it.url).encode())
+                put("type", type)
+                put("name", it.name)
+                it.posterUrl?.let { put("poster", it) }
             }
+        }
     } catch (e: Exception) {
         println("hless: catalog failed for $type/${parameters["id"]}: ${e.javaClass.simpleName}")
         return respond(HttpStatusCode.BadGateway)
@@ -423,8 +430,18 @@ private fun manifest(providers: List<ProviderInfoDto>, logo: String): JsonObject
     put("name", Config.addonName)
     put("logo", logo)
     put("description", "Streams resolved by CloudStream extensions on your own server.")
-    put("resources", jsonStrings(listOf("stream", "catalog", "meta")))
-    put("types", jsonStrings(listOf("movie", "series", "anime")))
+    val types = jsonStrings(listOf("movie", "series", "anime"))
+    put("resources", buildJsonArray {
+        add("stream")
+        add("catalog")
+        // Details only of its own catalogs' titles, or Stremio would ask for those of every title.
+        addJsonObject {
+            put("name", "meta")
+            put("types", types)
+            put("idPrefixes", jsonStrings(listOf("hless:")))
+        }
+    })
+    put("types", types)
     put("idPrefixes", jsonStrings(listOf("tt", "kitsu:", "hless:")))
     put("catalogs", JsonArray(catalogs(providers)))
     put("behaviorHints", buildJsonObject {
@@ -456,7 +473,16 @@ private val addonJson = Json {
 
 /** Starts the addon server on [Config.port] (all interfaces) and blocks. */
 fun startAddonServer(service: StreamService, client: EngineClient, providers: ProviderCache) {
-    embeddedServer(Netty, host = "0.0.0.0", port = Config.port) {
+    embeddedServer(Netty, configure = {
+        connector {
+            host = "0.0.0.0"
+            port = Config.port
+        }
+        // A person's settings are part of the address, and so of the Referer header: some 22 characters for
+        // each provider. The defaults are 4,096 and 8,192.
+        maxInitialLineLength = 16_384
+        maxHeaderSize = 16_384
+    }) {
         addonModule(
             service, client, Config.secret,
             defaults = Settings.fromConfig(),

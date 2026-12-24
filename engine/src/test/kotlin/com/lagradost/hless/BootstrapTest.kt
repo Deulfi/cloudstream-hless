@@ -1,5 +1,6 @@
 package com.lagradost.hless
 
+import com.lagradost.macos.models.PluginDto
 import com.lagradost.macos.models.RepoPluginDto
 import com.lagradost.macos.models.RepositoryDto
 import kotlinx.coroutines.runBlocking
@@ -61,11 +62,21 @@ class BootstrapTest {
         /** The address the engine stores a repository under, when it is not the one given. */
         private val resolvesTo: String? = null,
         private val autoUpdateFails: Boolean = false,
+        /** The repositories that cannot be loaded, and how often. */
+        private val unreachable: MutableMap<String, Int> = mutableMapOf(),
     ) : EngineClient by unusedEngine {
         val calls = mutableListOf<String>()
         var installedFrom: String? = null
 
-        override suspend fun syncRepo(url: String) = RepositoryDto(name = "r", url = resolvesTo ?: url, status = "ok")
+        override suspend fun plugins() = emptyList<PluginDto>()
+        override suspend fun syncRepo(url: String): RepositoryDto {
+            val left = unreachable[url] ?: 0
+            if (left > 0) {
+                unreachable[url] = left - 1
+                throw EngineException(502, "download_failed", "no network")
+            }
+            return RepositoryDto(name = "r", url = resolvesTo ?: url, status = "ok")
+        }
         override suspend fun consent(url: String) {
             calls += "consent"
         }
@@ -101,6 +112,14 @@ class BootstrapTest {
         val client = FakeClient(autoUpdateFails = true)
         bootstrap(client, autoUpdate = true)   // must not throw
         assertEquals(listOf("autoUpdate:true"), client.calls)
+    }
+
+    @Test
+    fun `a repository that cannot be loaded is tried again until it can, the others are not`() = runBlocking {
+        val client = FakeClient(catalog = listOf(plugin("a")), unreachable = mutableMapOf("https://two" to 2))
+        bootstrap(client, autoUpdate = true, repos = listOf("https://one", "https://two"), retryMs = 1)
+        assertEquals(listOf("autoUpdate:true", "install:a", "install:a"), client.calls)
+        assertEquals("https://two", client.installedFrom)
     }
 
     @Test

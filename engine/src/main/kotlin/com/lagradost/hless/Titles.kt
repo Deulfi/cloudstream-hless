@@ -33,19 +33,17 @@ class TitleSource(
     override suspend fun lookup(type: String, id: String): TitleInfo? {
         // v2: entries carry the runtime; older ones have none.
         val key = "v2|$type|$id|${langs.joinToString(",")}"
-        store.read<TitleInfo>(key, TITLE_TTL_MS)?.let { return it }
-        val askTmdb = tmdbKey != null && !Tmdb.isRejected()
-        val info = if (askTmdb) tmdb(type, id, tmdbKey, langs) else null
-        if (info != null) {
-            store.write(key, info)
-            return info
+        // Names from TMDB have an entry of their own: an English one from before there was a TMDB key must not hide them.
+        store.read<TitleInfo>("$key|tmdb", TITLE_TTL_MS)?.let { return it }
+        if (tmdbKey != null && !Tmdb.isRejected()) {
+            tmdb(type, id, tmdbKey, langs)?.let { info ->
+                store.write("$key|tmdb", info)
+                return info
+            }
+            // Not kept: a bad moment of TMDB must not leave the title without its translated names for a month.
+            return cinemeta(type, id)
         }
-        val fallback = cinemeta(type, id) ?: return null
-        // The English-only fallback is kept only when TMDB was not an option. If TMDB
-        // was asked and failed, a bad moment must not leave the title without its
-        // translated names for a month.
-        if (!askTmdb) store.write(key, fallback)
-        return fallback
+        return store.read<TitleInfo>(key, TITLE_TTL_MS) ?: cinemeta(type, id)?.also { store.write(key, it) }
     }
 }
 

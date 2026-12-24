@@ -137,6 +137,16 @@ class ConfigTest {
     }
 
     @Test
+    fun `an address without http in front gets it`() {
+        val config = ConfigValues(
+            mapOf("HLESS_MEDIAFLOW_URL" to "192.168.1.10:8888/", "HLESS_SOLVER_URL" to "solver:8191", "HLESS_PUBLIC_URL" to "HTTPS://hless.example"),
+        )
+        assertEquals("http://192.168.1.10:8888", config.mediaflowUrl)
+        assertEquals("http://solver:8191", config.solverUrl)
+        assertEquals("HTTPS://hless.example", config.publicUrl)
+    }
+
+    @Test
     fun `empty string means unset`() {
         val config = ConfigValues(mapOf("HLESS_SECRET" to "   ", "HLESS_TMDB_KEY" to ""))
         assertNull(config.secret)

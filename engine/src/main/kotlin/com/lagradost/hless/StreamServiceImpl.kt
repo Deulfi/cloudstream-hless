@@ -2,7 +2,6 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.ProviderInfoDto
-import com.lagradost.macos.models.SearchResultDto
 import com.lagradost.macos.models.StreamLinkDto
 import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.CancellationException
@@ -58,11 +57,10 @@ class StreamServiceImpl(
     private val providerTimeoutMs: Long = 45_000L,
     /**
      * Title searches. The engine runs 8 searches at once and queues the rest in no
-     * useful order; asking for 6 here keeps its queue empty, so the order in which
-     * the providers were started is the order in which they search (the semaphore
-     * is fair).
+     * useful order; asking for 6 here keeps its queue empty, so the providers search
+     * in the order of their [ProviderTask.turn].
      */
-    private val searchGate: Semaphore = Semaphore(SEARCH_GATE),
+    private val searchGate: SearchGate = SearchGate(SEARCH_GATE),
     /** The provider list (60 s cache), shared with the addon's routes. */
     private val providers: ProviderCache = ProviderCache(client),
 ) : StreamService {
@@ -73,6 +71,8 @@ class StreamServiceImpl(
     private class ProviderTask(
         val provider: ProviderInfoDto,
         val usefulness: Usefulness,
+        /** Its place among the providers of its title: of several titles, the first providers of each search first. */
+        val turn: Int,
         startedAt: Long,
         /** It failed the last few times: its links are taken when they come, not waited for. */
         val failing: Boolean,
@@ -133,11 +133,11 @@ class StreamServiceImpl(
         val started = clock()
         if (id.startsWith("hless:")) return hlessStreams(id, settings)
         val parsed = parseStremioId(type, id) ?: return StreamResult(emptyList(), true)
-        if (running() >= MAX_RUNNING) {
+        if (running() >= MAX_RUNNING && tasks.keys.none { it.id == parsed }) {
             // Every distinct title starts work at every provider; without a bound a client
             // asking for thousands of ids would exhaust memory and hammer the sites.
             RateLimitedLog.log("overload", "hless: too many providers running, new titles are refused for now", 60_000L)
-            return StreamResult(emptyList(), false)
+            return StreamResult(emptyList(), false, loading = running())
         }
         if (settings.serverProxy) MediaFlow.wake(scope)
         val effectiveType = if (type != "anime") type else if (parsed.episode != null) "series" else "movie"
@@ -152,7 +152,7 @@ class StreamServiceImpl(
         for ((provider, usefulness) in order(asked, settings.rank)) {
             // sorted: the dormant providers come last and wait for all the others to be through their search
             val before = if (usefulness == Usefulness.DORMANT) wanted.filter { it.usefulness != Usefulness.DORMANT } else emptyList()
-            wanted += taskFor(provider, usefulness, effectiveType, parsed, info, before)
+            wanted += taskFor(provider, usefulness, turn = wanted.size, effectiveType, parsed, info, before)
         }
         evictOldFinished()
         val relevant = relevantOf(wanted)
@@ -239,7 +239,7 @@ class StreamServiceImpl(
             if (tasks.containsKey(TaskKey(type, next, providerId))) continue
             scope.launch {
                 // Only a preparation: whatever fails here, the request for the episode itself will tell.
-                runCatching { withSearchPlace { resolveData(it, providerId, type, next, info, matches) } }
+                runCatching { withSearchPlace(turn = Int.MAX_VALUE) { resolveData(it, providerId, type, next, info, matches, it::take) } }
             }
         }
     }
@@ -262,31 +262,32 @@ class StreamServiceImpl(
     private fun taskFor(
         provider: ProviderInfoDto,
         usefulness: Usefulness,
+        turn: Int,
         type: String,
         id: StremioId,
         info: TitleInfo,
         startAfter: List<ProviderTask>,
     ): ProviderTask {
         val now = clock()
-        val fresh = ProviderTask(provider, usefulness, now, stats.isFailing(provider.name), startAfter)
+        val fresh = ProviderTask(provider, usefulness, turn, now, stats.isFailing(provider.name), startAfter)
         val chosen = tasks.compute(TaskKey(type, id, provider.providerId)) { _, current ->
             if (current != null && isFresh(current, now)) current else fresh
         }!!
         if (chosen === fresh) {
-            // Undispatched: the task queues for the search gate right here, so the gate's queue
-            // is in the order the providers were started.
+            // Undispatched: the task takes a free search place right here, so the first ones go to
+            // the providers that were started first.
             fresh.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { runProvider(fresh, type, id, info) }
         }
         return chosen
     }
 
     /**
-     * Runs [block] with a client that queues for a search place at its first search and keeps it
-     * for the following ones, for at most [gateHoldMs] and not for the details. A provider whose
-     * page is already known never queues.
+     * Runs [block] with a client that can [take][SearchPlace.take] a search place and keeps it for
+     * all its searches, for at most [gateHoldMs] and not for the details. A provider whose page is
+     * already known never queues.
      */
-    private suspend fun <T> withSearchPlace(queued: (Boolean) -> Unit = {}, block: suspend (EngineClient) -> T): T = coroutineScope {
-        val place = SearchPlace(this, queued)
+    private suspend fun <T> withSearchPlace(turn: Int, queued: (Boolean) -> Unit = {}, block: suspend (SearchPlace) -> T): T = coroutineScope {
+        val place = SearchPlace(this, turn, queued)
         try {
             block(place)
         } finally {
@@ -296,26 +297,22 @@ class StreamServiceImpl(
 
     private inner class SearchPlace(
         private val scope: CoroutineScope,
+        private val turn: Int,
         /** Told true while waiting for the place, false once it is held. */
         private val queued: (Boolean) -> Unit,
     ) : EngineClient by client {
-        private var asked = false
         private var timer: Job? = null
         private val held = AtomicBoolean(false)
 
-        override suspend fun search(providerId: String, query: String, timeoutMs: Long): List<SearchResultDto> {
-            if (!asked) {
-                asked = true
-                queued(true)
-                searchGate.acquire()
-                queued(false)
-                held.set(true)
-                timer = scope.launch {
-                    delay(gateHoldMs)
-                    giveBack()
-                }
+        suspend fun take() {
+            queued(true)
+            searchGate.acquire(turn)
+            queued(false)
+            held.set(true)
+            timer = scope.launch {
+                delay(gateHoldMs)
+                giveBack()
             }
-            return client.search(providerId, query, timeoutMs)
         }
 
         override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto {
@@ -351,8 +348,8 @@ class StreamServiceImpl(
         }
         try {
             withTimeout(providerTimeoutMs) {
-                val data = withSearchPlace({ task.queued = it }) { placed ->
-                    resolveData(placed, provider.providerId, type, id, info, matches) {
+                val data = withSearchPlace(task.turn, { task.queued = it }) { place ->
+                    resolveData(place, provider.providerId, type, id, info, matches, place::take) {
                         // Having the title is not enough: what counts is whether links come of it.
                         if (it == SearchOutcome.HIT) found = true else record(it)
                     }

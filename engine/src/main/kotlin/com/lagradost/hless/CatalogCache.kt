@@ -21,7 +21,21 @@ internal class CatalogCache(private val client: EngineClient) {
     private val entries = ConcurrentHashMap<String, CompletableDeferred<List<SearchResultDto>>>()
     private val gate = Semaphore(CONCURRENCY)
 
-    suspend fun home(providerId: String, page: Int): List<SearchResultDto> =
+    /**
+     * The first home page that goes on after the [shown] titles of [types] the app has already: it
+     * counts titles, and a page of a site can have any number. What an earlier page had is left
+     * out, and a page without anything new is the end: many sites send the same one for ever.
+     */
+    suspend fun homeAfter(providerId: String, types: Set<String>, shown: Int): List<SearchResultDto> {
+        val seen = HashSet<String>()
+        for (page in 1..MAX_PAGES) {
+            val fresh = home(providerId, page).filter { it.type in types && seen.add(it.url) }
+            if (fresh.isEmpty() || seen.size > shown) return fresh
+        }
+        return emptyList()
+    }
+
+    private suspend fun home(providerId: String, page: Int): List<SearchResultDto> =
         shared("home|$page|$providerId", HOME_TTL_MS) {
             client.home(providerId, page).lists.flatMap { it.items }
         }
@@ -57,6 +71,8 @@ internal class CatalogCache(private val client: EngineClient) {
         const val HOME_TTL_MS = 10 * 60_000L
         private const val SEARCH_TTL_MS = 60_000L
         private const val CONCURRENCY = 8
-        private const val MAX_ENTRIES = 100
+        private const val MAX_PAGES = 100
+        /** With 100 providers: the first page of each, a search at each, and room for scrolling. */
+        private const val MAX_ENTRIES = 300
     }
 }

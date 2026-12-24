@@ -52,7 +52,7 @@ jobs:
             engine/build/libs/daemon.jar
             engine/build/sbom/
 
-  # Independent of the test job: a failing upstream test must not block the image.
+  # Independent of the test job: a failing upstream test must not block the image, one of Hless's own does.
   image:
     name: Container image
     runs-on: ubuntu-latest
@@ -69,8 +69,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6 (pinned third-party action)
-      - name: Build fat jar
-        run: ./gradlew :engine:jar --console=plain
+      - name: Run Hless's own tests and build the fat jar
+        run: ./gradlew :engine:test --tests 'com.lagradost.hless.*' :engine:jar --console=plain
       - name: Build image
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"

@@ -55,6 +55,21 @@ class TitlesTest {
     }
 
     @Test
+    fun `a title first opened without a tmdb key gets its translated names once there is one, and keeps them`() = runBlocking {
+        val store = tempStore()
+        val names = listOf(null, "k", null).map { key ->
+            TitleSource(
+                store = store,
+                tmdbKey = key,
+                langs = listOf("de"),
+                tmdb = { _, _, _, _ -> TitleInfo(listOf("Deutsch"), 2001) },
+                cinemeta = { _, _ -> TitleInfo(listOf("English"), 2001) },
+            ).lookup("movie", "tt1")?.names
+        }
+        assertEquals(listOf(listOf("English"), listOf("Deutsch"), listOf("Deutsch")), names)
+    }
+
+    @Test
     fun `cache key includes the language list`() = runBlocking {
         val shared = tempStore()
         val cinemetaCalls = AtomicInteger(0)

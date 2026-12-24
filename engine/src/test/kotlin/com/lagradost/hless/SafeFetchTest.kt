@@ -4,10 +4,9 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Dns
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -38,16 +37,6 @@ class SafeFetchTest {
         for (text in listOf("93.184.216.34", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1111")) {
             assertTrue(isPublicAddress(address(text)), text)
         }
-    }
-
-    @Test
-    fun `the resolver refuses a host if any of its addresses is not public`() {
-        val mixed = Dns { listOf(address("93.184.216.34"), address("10.0.0.5")) }
-        assertFailsWith<UnknownHostException> { PublicOnlyDns(mixed).lookup("x.example") }
-        val public = Dns { listOf(address("93.184.216.34")) }
-        assertEquals(1, PublicOnlyDns(public).lookup("x.example").size)
-        val privateOnly = Dns { listOf(address("10.0.0.5")) }
-        assertFailsWith<UnknownHostException> { PublicOnlyDns(privateOnly).lookup("x.example") }
     }
 
     @Test
@@ -89,18 +78,25 @@ class SafeFetchTest {
     }
 
     @Test
-    fun `a request to a loopback address is refused unless private addresses are allowed`() = runBlocking {
+    fun `a request to a loopback address is refused, however it is written, unless private addresses are allowed`() = runBlocking {
+        val requests = AtomicInteger()
         val base = server { s ->
             s.createContext("/p") { ex ->
+                requests.incrementAndGet()
                 val body = "#EXTM3U\n".toByteArray()
                 ex.sendResponseHeaders(200, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
             }
         }
-        assertNull(SafeFetch().fetch("GET", "$base/p", emptyMap(), 1024))
-        val response = assertNotNull(SafeFetch(allowPrivate = true).fetch("GET", "$base/p", emptyMap(), 1024))
-        assertEquals(200, response.status)
-        assertEquals("#EXTM3U\n", String(response.body))
+        for (host in listOf("127.0.0.1", "localhost", "127.1", "2130706433")) {
+            val url = base.replace("127.0.0.1", host) + "/p"
+            requests.set(0)
+            assertNull(SafeFetch().fetch("GET", url, emptyMap(), 1024), host)
+            assertEquals(0, requests.get(), host)
+            val response = assertNotNull(SafeFetch(allowPrivate = true).fetch("GET", url, emptyMap(), 1024), host)
+            assertEquals(200, response.status)
+            assertEquals("#EXTM3U\n", String(response.body))
+        }
     }
 
     @Test

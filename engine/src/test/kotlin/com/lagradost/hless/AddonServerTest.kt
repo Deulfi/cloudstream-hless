@@ -129,10 +129,12 @@ class AddonServerTest {
             assertEquals("*", response.headers[HttpHeaders.AccessControlAllowOrigin])
             assertEquals("*", response.headers[HttpHeaders.AccessControlAllowHeaders])
             val json = Json.parseToJsonElement(response.bodyAsText())
-            assertEquals(
-                listOf("stream", "catalog", "meta"),
-                json.jsonObject["resources"]!!.jsonArray.map { it.jsonPrimitive.content },
-            )
+            val resources = json.jsonObject["resources"]!!.jsonArray
+            assertEquals(listOf("stream", "catalog"), resources.take(2).map { it.jsonPrimitive.content })
+            // Details only of its own catalogs' titles: Stremio must not ask for those of every title.
+            val meta = resources.drop(2).single().jsonObject
+            assertEquals("meta", meta.text("name"))
+            assertEquals(listOf("hless:"), meta["idPrefixes"]!!.jsonArray.map { it.jsonPrimitive.content })
             assertEquals(
                 listOf("tt", "kitsu:", "hless:"),
                 json.jsonObject["idPrefixes"]!!.jsonArray.map { it.jsonPrimitive.content },
@@ -226,19 +228,32 @@ class AddonServerTest {
             val metas = Json.parseToJsonElement(response.bodyAsText()).jsonObject["metas"]!!.jsonArray.map { it.jsonObject }
             assertEquals(1, metas.size)
             assertEquals("Found", metas[0].text("name"))
-            assertEquals(listOf("a" to "found"), engine.searchCalls)
+            // Scrolling on in the results: there are no more, and no home page either.
+            for (extra in listOf("search=found&skip=1", "skip=1&search=found")) {
+                assertEquals(0, client.json("/catalog/movie/$id/$extra.json").jsonObject["metas"]!!.jsonArray.size)
+            }
+            client.get("/catalog/movie/$id/search=Tom%20%26%20Jerry.json")
+            assertEquals(listOf("a" to "found", "a" to "Tom & Jerry"), engine.searchCalls)
+            assertEquals(emptyList(), engine.homeCalls)
         }
     }
 
     @Test
-    fun `catalog skip route pages the home page`() {
-        val engine = FakeClient(providers = listOf(providerA))
+    fun `scrolling on in a catalog gives what the app does not have yet, whatever the size of a page`() {
+        val pages = listOf("1 2 3", "3 4 5", "3 4 5", "6")   // many sites send their last page again and again
+        val engine = FakeClient(providers = listOf(providerA), homeHandler = { p, page ->
+            val items = pages[page - 1].split(" ").map { SearchResultDto(name = it, url = "https://a/$it", provider = p, type = "Movie") } +
+                SearchResultDto(name = "A Show", url = "https://a/show$page", provider = p, type = "TvSeries")
+            HomePageDto(provider = p, page = page, lists = listOf(HomePageListDto(name = "l", isHorizontal = true, items = items)))
+        })
         val id = "hless-" + HlessId.b64url("a")
         testApplication {
             application { addonModule(RecordingService(), engine, null) }
-            val response = client.get("/catalog/movie/$id/skip=50.json")
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(listOf("a" to 2), engine.homeCalls)
+            suspend fun titles(extra: String) = client.json("/catalog/movie/$id$extra.json").jsonObject["metas"]!!.jsonArray.map { it.jsonObject.text("name") }
+            assertEquals(listOf("1", "2", "3"), titles(""))
+            assertEquals(listOf("4", "5"), titles("/skip=3"))
+            assertEquals(emptyList(), titles("/skip=5"))
+            assertEquals(listOf(1, 2, 3), engine.homeCalls.map { it.second })   // each page is loaded once
         }
     }
 
@@ -300,6 +315,15 @@ class AddonServerTest {
             assertEquals(HttpStatusCode.NotFound, client.get("/stream/movie/tt0111161.json").status)
             assertEquals(HttpStatusCode.OK, client.get("/s3cret/manifest.json").status)
             assertEquals(HttpStatusCode.OK, client.get("/s3cret/stream/movie/tt0111161.json").status)
+        }
+    }
+
+    @Test
+    fun `a secret with braces lets only itself through`() {
+        testApplication {
+            application { addonModule(RecordingService(), FakeClient(), "a{b}c") }
+            assertEquals(HttpStatusCode.NotFound, client.get("/aXc/manifest.json").status)
+            assertEquals(HttpStatusCode.OK, client.get("/a%7Bb%7Dc/manifest.json").status)
         }
     }
 

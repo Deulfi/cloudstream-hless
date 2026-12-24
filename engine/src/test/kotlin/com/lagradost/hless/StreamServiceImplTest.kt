@@ -9,7 +9,7 @@ import com.lagradost.macos.models.StreamLinkDto
 import com.lagradost.macos.models.SubtitleDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
@@ -170,17 +170,35 @@ class StreamServiceImplTest {
     }
 
     @Test
-    fun `new titles are refused while too many providers are running`() = runBlocking {
+    fun `new titles are refused while too many providers are running, one that is being searched is not`() = runBlocking {
         val many = (1..160).map { provider("p$it") }
         val fake = FakeClient(
             providers = many,
-            searchDelayMs = many.associate { it.providerId to 60_000L },
+            searchDelayMs = many.drop(1).associate { it.providerId to 60_000L },
+            links = mapOf("p1" to listOf(link("https://p1.example/stream"))),
         )
         val service = service(fake, deadlineMs = 300, minWaitMs = 100, quietMs = 100)
-        assertEquals(160, service.streams("movie", "tt0000011", Settings()).loading)   // and they stay running
-        val refused = service.streams("movie", "tt0000012", Settings())
-        assertFalse(refused.complete)
-        assertEquals(0, refused.loading)   // nothing was started for it
+        service.streams("movie", "tt0000011", Settings())   // and all but the first provider stay running
+        repeat(2) {
+            val refused = service.streams("movie", "tt0000012", Settings())
+            assertFalse(refused.complete)
+            assertTrue(refused.loading in 1..160, "${refused.loading}")   // the first title's: nothing was started for this one
+        }
+        assertEquals(listOf("https://p1.example/stream"), service.streams("movie", "tt0000011", Settings()).streams.map { it.url })
+    }
+
+    @Test
+    fun `of two titles opened together the first providers of both search before the others`() = runBlocking {
+        val names = (1..20).map { "p$it" }
+        val fake = FakeClient(providers = names.map { provider(it) }, searchDelayMs = names.associateWith { 1_500L })
+        val service = service(fake, deadlineMs = 200, minWaitMs = 100, quietMs = 100)
+        val settings = Settings(rank = RankSettings(order = names, smart = false))
+        service.streams("movie", "tt0000070", settings)
+        service.streams("movie", "tt0000071", settings)
+        withTimeout(10_000) { while (fake.searches.size < 12) delay(20) }   // six at once, then the next six
+        val begun = fake.searches.toList().map { it.first }
+        val best = names.take(6).toSet()
+        assertEquals(listOf(best, best), listOf(begun.take(6).toSet(), begun.drop(6).take(6).toSet()))
     }
 
     @Test
@@ -433,7 +451,7 @@ class StreamServiceImplTest {
         assertEquals(1, result.loading)
     }
 
-    private fun timeoutService(fake: FakeClient, stats: ProviderStats, gate: Semaphore) = StreamServiceImpl(
+    private fun timeoutService(fake: FakeClient, stats: ProviderStats, gate: SearchGate) = StreamServiceImpl(
         fake, titles = FakeTitles(), prober = NoProbe, deadlineMs = 300, minWaitMs = 100, quietMs = 100, emptyWaitMs = 0,
         stats = stats, prefetch = false, matches = freshMatches(), providerTimeoutMs = 400, searchGate = gate,
     ).also { services += it }
@@ -441,8 +459,8 @@ class StreamServiceImplTest {
     @Test
     fun `a provider that timed out waiting for a search place is not counted as failing`() = runBlocking {
         val stats = freshStats()
-        val gate = Semaphore(1)
-        gate.acquire()   // every place taken, for longer than the provider may take
+        val gate = SearchGate(1)
+        gate.acquire(0)   // every place taken, for longer than the provider may take
         val fake = FakeClient(providers = listOf(provider("queued")))
         timeoutService(fake, stats, gate).streams("movie", "tt0000044", Settings())
         delay(600)
@@ -454,7 +472,7 @@ class StreamServiceImplTest {
     fun `a provider that timed out in its own search is counted as failing`() = runBlocking {
         val stats = freshStats()
         val fake = FakeClient(providers = listOf(provider("slow")), searchDelayMs = mapOf("slow" to 60_000L))
-        timeoutService(fake, stats, Semaphore(1)).streams("movie", "tt0000045", Settings())
+        timeoutService(fake, stats, SearchGate(1)).streams("movie", "tt0000045", Settings())
         delay(600)
         assertEquals(1, stats.counts("slow").fails)
     }

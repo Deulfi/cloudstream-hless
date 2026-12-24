@@ -55,6 +55,7 @@ scripts/build_dev.sh
 scripts/build_media_stack.sh
 scripts/bundle_media.sh
 scripts/bundle_runtime.sh
+scripts/catalog_compat_run.py
 scripts/check_min_os.sh
 scripts/check_package_size.py
 scripts/ci_changes.py

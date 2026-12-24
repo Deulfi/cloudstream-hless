@@ -101,8 +101,8 @@ are defaults that each user can change on the configuration page.
 | `HLESS_PROVIDERS_ALLOW` | none | Use only these providers. |
 | `HLESS_PROVIDERS_FIRST` | none | List these providers first. |
 | `HLESS_SORT` | `lang` | Sort by `lang`, `quality`, `provider` or `size`. |
-| `HLESS_MAX_PER_PROVIDER` | `6` | Most streams listed per provider. |
-| `HLESS_MAX_STREAMS` | `40` | Most streams listed in total. |
+| `HLESS_MAX_PER_PROVIDER` | `6` | Most streams listed per provider. `0` is no limit. |
+| `HLESS_MAX_STREAMS` | `40` | Most streams listed in total. `0` is no limit. |
 | `HLESS_VARIANTS` | `fold` | `fold` lists a stream with several resolutions once, `all` lists each resolution. |
 | `HLESS_ANIME_AUDIO` | `sub` | `sub` or `dub`, for titles from Anime Kitsu. |
 | `HLESS_LABEL` | `大 Hless` | First line of every stream in the list, at most 20 characters. |

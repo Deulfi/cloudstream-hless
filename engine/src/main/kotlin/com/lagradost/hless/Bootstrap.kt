@@ -22,12 +22,22 @@ internal fun dropOldTranslations(home: File = CloudDirs.home, version: String = 
     }
 }
 
+/** The longest wait before a repository that could not be loaded is tried again. */
+private const val MAX_RETRY_MS = 3_600_000L
+
 /**
  * Syncs the configured repositories and installs the configured plugins, so
  * the container needs no manual API calls. One repository failing must not
- * stop the others; nothing is ever uninstalled here.
+ * stop the others; it is tried again until it loads, as on a first start
+ * without internet. Nothing is ever uninstalled here.
  */
-suspend fun bootstrap(client: EngineClient, autoUpdate: Boolean = Config.extensionUpdates) {
+suspend fun bootstrap(
+    client: EngineClient,
+    autoUpdate: Boolean = Config.extensionUpdates,
+    repos: List<String> = Config.repos,
+    /** The first wait before another try; each further one is twice as long. */
+    retryMs: Long = 60_000,
+) {
     // Installed extensions only get their fixes when the engine updates them itself
     // (on every repository sync, and every 6 hours); it ships with that off. Set every
     // start, so turning HLESS_EXTENSION_UPDATES off also stops updates turned on before.
@@ -36,30 +46,41 @@ suspend fun bootstrap(client: EngineClient, autoUpdate: Boolean = Config.extensi
     } catch (e: Exception) {
         println("hless: could not set extension updates: ${e.javaClass.simpleName}")
     }
-    if (Config.repos.isEmpty()) {
+    if (repos.isEmpty()) {
         println("hless: no repositories configured")
         return
     }
-    for ((index, url) in Config.repos.withIndex()) {
-        if (index > 0) delay(2_000) // /repos/sync allows about one call every 2 s
-        syncAndInstall(client, url)
-    }
+    var missing = syncAll(client, repos)
     logPlugins(client)
+    var wait = retryMs
+    while (missing.isNotEmpty()) {
+        println("hless: ${missing.size} of ${repos.size} repositories not loaded, next try in ${wait / 60_000} min")
+        delay(wait)
+        wait = minOf(wait * 2, MAX_RETRY_MS)
+        missing = syncAll(client, missing)
+    }
 }
 
-internal suspend fun syncAndInstall(client: EngineClient, address: String) {
+/** Returns the repositories that could not be loaded. */
+private suspend fun syncAll(client: EngineClient, repos: List<String>): List<String> = repos.filterIndexed { index, url ->
+    if (index > 0) delay(2_000) // /repos/sync allows about one call every 2 s
+    !syncAndInstall(client, url)
+}
+
+/** Returns whether the repository could be loaded. */
+internal suspend fun syncAndInstall(client: EngineClient, address: String): Boolean {
     // The engine knows a repository only by its resolved URL, not by the short code or link that led there.
     val url = try {
         client.syncRepo(address).url
     } catch (e: Exception) {
         println("hless: repo $address failed: ${e.message}")
-        return
+        return false
     }
     val catalog = try {
         client.repoPlugins(url)
     } catch (e: Exception) {
         println("hless: repo $url catalog failed: ${e.message}")
-        return
+        return false
     }
     for (plugin in choosePlugins(catalog, Config.plugins)) {
         if (plugin.installationId != null) {
@@ -75,6 +96,7 @@ internal suspend fun syncAndInstall(client: EngineClient, address: String) {
             println("hless: ${plugin.name} failed: ${e.message}")
         }
     }
+    return true
 }
 
 /** The engine installs nothing from a repository before someone agreed to it once: configuring the repository was that. */

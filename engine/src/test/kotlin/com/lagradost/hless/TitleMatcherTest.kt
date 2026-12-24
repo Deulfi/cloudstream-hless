@@ -5,12 +5,16 @@ import com.lagradost.macos.models.EpisodeDto
 import com.lagradost.macos.models.SearchResultDto
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TitleMatcherTest {
     private fun result(name: String, type: String = "Movie", year: Int? = null) =
         SearchResultDto(name = name, url = "https://example.org/page", provider = "p", type = type, year = year)
+
+    private fun pickMatch(info: TitleInfo, wanted: Set<String>, results: List<SearchResultDto>) =
+        pickMatches(info, wanted, results, nearNeedsYear = false).firstOrNull()
 
     @Test
     fun `exact match beats fuzzy match`() {
@@ -79,6 +83,33 @@ class TitleMatcherTest {
         val info = TitleInfo(listOf("Inception"), 2010)
         val picked = pickMatch(info, wantedTypes("movie"), listOf(result("Inception", year = 2011)))
         assertEquals(2011, picked?.year)
+    }
+
+    @Test
+    fun `an accent makes no other title, however short the name`() {
+        for ((name, listed) in listOf("Shōgun" to "Shogun (2024)", "Élite" to "Elite", "Pokémon" to "POKEMON")) {
+            assertEquals(listed, pickMatch(TitleInfo(listOf(name), 2024), wantedTypes("series"), listOf(result(listed, "TvSeries")))?.name)
+        }
+        assertEquals("進撃の巨人", normalize("進撃の巨人"))
+    }
+
+    @Test
+    fun `a year written twice counts as that year`() {
+        val info = TitleInfo(listOf("The Lion King"), 2019)
+        assertNull(pickMatch(info, wantedTypes("movie"), listOf(result("The Lion King", year = 19941994))))
+        assertEquals(20192019, pickMatch(info, wantedTypes("movie"), listOf(result("The Lion King"), result("The Lion King", year = 20192019)))?.year)
+        assertEquals(listOf(true, false, false), listOf(19941994, 20192019, 0).map { isAnotherYear(it, 2019) })
+    }
+
+    @Test
+    fun `a series of a nearly equal name counts only in a year close by, an anime also without one`() {
+        fun found(name: String, listed: SearchResultDto) =
+            pickMatches(TitleInfo(listOf(name), 2020), wantedTypes("series"), listOf(listed), nearNeedsYear = true).isNotEmpty()
+        assertFalse(found("The Outsider", result("The Outsiders", "TvSeries")))
+        assertFalse(found("The Outsider", result("The Outsiders", "TvSeries", 1990)))
+        assertTrue(found("The Outsider", result("The Outsiders", "TvSeries", 2020)))
+        assertTrue(found("The Outsider", result("The Outsider", "TvSeries")))
+        assertTrue(found("Haikyuu!!", result("Haikyu!!", "Anime")))
     }
 
     private fun details(eps: List<EpisodeDto>) =

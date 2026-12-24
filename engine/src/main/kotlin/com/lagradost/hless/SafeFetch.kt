@@ -1,6 +1,7 @@
 package com.lagradost.hless
 
 import com.lagradost.macos.RepositoryTransport
+import com.lagradost.macos.network.PublicEgress
 import kotlinx.coroutines.CancellationException
 import okhttp3.Call
 import okhttp3.Dns
@@ -15,7 +16,6 @@ import okhttp3.Request
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.net.UnknownHostException
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
@@ -31,17 +31,8 @@ fun isPublicAddress(address: InetAddress): Boolean = RepositoryTransport.isPubli
 
 private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
-/** A host that is an IP literal (OkHttp does not ask [Dns] about those). */
+/** A host that is an IP address in the usual form. */
 internal fun isIpLiteral(host: String): Boolean = host.contains(':') || IPV4_LITERAL.matches(host)
-
-/** Resolves like the system, but refuses a host if any of its addresses is not public. */
-class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
-    override fun lookup(hostname: String): List<InetAddress> {
-        val addresses = delegate.lookup(hostname)
-        if (addresses.any { !isPublicAddress(it) }) throw UnknownHostException("blocked address")
-        return addresses
-    }
-}
 
 private val BLOCKED_HEADERS = setOf(
     "host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "range",
@@ -112,8 +103,8 @@ interface ProbeHttp {
 
 /**
  * The probe's HTTP client: http and https only, redirects followed by
- * hand (at most 3, every hop checked), connections only to public addresses,
- * short timeouts, a bounded body.
+ * hand (at most 3), requests only to public addresses ([PublicEgress]), short
+ * timeouts, a bounded body.
  */
 class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -122,7 +113,7 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.SECONDS)
-        .dns(if (allowPrivate) Dns.SYSTEM else PublicOnlyDns())
+        .apply { if (!allowPrivate) dns(PublicEgress.dns(Dns.SYSTEM)).addNetworkInterceptor(PublicEgress.interceptor) }
         .dispatcher(dispatcher(total = 64, perHost = 16))
         .build()
 
@@ -145,7 +136,6 @@ class SafeFetch(private val allowPrivate: Boolean = false) : ProbeHttp {
             val origin = current
             var sent = sanitizeProbeHeaders(headers)
             repeat(MAX_REDIRECTS + 1) {
-                if (!allowPrivate && isIpLiteral(current.host) && !isPublicAddress(InetAddress.getByName(current.host))) return null
                 val builder = Request.Builder().url(current).method(method, null)
                 for ((name, value) in sent) builder.header(name, value)
                 if (!sent.keys.any { it.equals("User-Agent", ignoreCase = true) }) builder.header("User-Agent", DEFAULT_AGENT)
