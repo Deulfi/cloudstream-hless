@@ -141,6 +141,27 @@ class ResolverTest {
     }
 
     @Test
+    fun `a dead page does not hide the right film of the same name, nor count as not there`() = runBlocking {
+        val films = listOf("dead", "2020", "1989").map { SearchResultDto(name = "Some Movie", url = "https://p/$it", provider = "p", type = "Movie") }
+        fun client(results: List<SearchResultDto>, status: Int): EngineClient {
+            val site = SearchClient(results)
+            return object : EngineClient by site {
+                override suspend fun details(providerId: String, url: String, timeoutMs: Long) =
+                    if (url.endsWith("dead")) throw EngineException(status, null, "gone")
+                    else site.details(providerId, url, timeoutMs).copy(year = url.takeLast(4).toInt())
+            }
+        }
+        val cache = cache()
+        assertEquals("data", resolveData(client(films, 404), "p", "movie", id, info, cache))
+        assertEquals(MatchCache.Entry.Hit("https://p/2020"), cache.lookup("tt1", "p"))
+
+        val other = cache()   // only the wrong film is left
+        assertNull(resolveData(client(films - films[1], 404), "p", "movie", id, info, other))
+        assertFailsWith<EngineException> { resolveData(client(films - films[1], 502), "p", "movie", id, info, other) }
+        assertEquals(MatchCache.Entry.Absent, other.lookup("tt1", "p"))
+    }
+
+    @Test
     fun `after any error on a remembered page the next request searches again, as the site may have moved`() = runBlocking {
         val site = SearchClient(listOf(SearchResultDto(name = "Some Movie", url = "https://new/page", provider = "p", type = "Movie", year = 2020)))
         val client = object : EngineClient by site {

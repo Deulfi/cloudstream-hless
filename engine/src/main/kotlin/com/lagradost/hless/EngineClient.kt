@@ -5,7 +5,6 @@ import com.lagradost.macos.models.ExtensionSettingsUpdateDto
 import com.lagradost.macos.models.HealthDto
 import com.lagradost.macos.models.HomePageDto
 import com.lagradost.macos.models.LinksRequestDto
-import com.lagradost.macos.models.LinksResponseDto
 import com.lagradost.macos.models.LinksStreamEventDto
 import com.lagradost.macos.models.PluginDto
 import com.lagradost.macos.models.PluginInstallRequestDto
@@ -57,12 +56,7 @@ interface EngineClient {
     /** One page of the provider's main shelves. */
     suspend fun home(providerId: String, page: Int): HomePageDto
 
-    suspend fun links(providerId: String, data: String): LinksResponseDto
-
-    /**
-     * [links], telling each link and subtitle the moment its hoster is done (from any thread, but
-     * one at a time).
-     */
+    /** Tells each link and subtitle the moment its hoster is done (from any thread, but one at a time). */
     suspend fun linksAsFound(
         providerId: String,
         data: String,
@@ -136,20 +130,17 @@ class OkHttpEngineClient(private val baseUrl: String, private val token: String)
     override suspend fun home(providerId: String, page: Int): HomePageDto =
         get("/home", 30_000, "plugin" to providerId, "page" to page.toString())
 
-    override suspend fun links(providerId: String, data: String): LinksResponseDto =
-        json.decodeFromString(post("/links", LINKS_TIMEOUT_MS, linksRequest(providerId, data)))
-
     override suspend fun linksAsFound(
         providerId: String,
         data: String,
         onSubtitle: (SubtitleDto) -> Unit,
         onLink: (StreamLinkDto) -> Unit,
-    ) = exchange("/links/stream", LINKS_TIMEOUT_MS, body = linksRequest(providerId, data)) { response ->
-        readLinks(generateSequence(response.body.source()::readUtf8Line), onSubtitle, onLink)
+    ) {
+        val request = json.encodeToString(LinksRequestDto(plugin = providerId, data = data, budgetMs = LINKS_BUDGET_MS))
+        exchange("/links/stream", LINKS_TIMEOUT_MS, body = request) { response ->
+            readLinks(generateSequence(response.body.source()::readUtf8Line), onSubtitle, onLink)
+        }
     }
-
-    private fun linksRequest(providerId: String, data: String) =
-        json.encodeToString(LinksRequestDto(plugin = providerId, data = data, budgetMs = LINKS_BUDGET_MS))
 
     /** One JSON event per line, closed by `done`. Links already told stay valid when it throws. */
     internal fun readLinks(lines: Sequence<String>, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit) {

@@ -22,14 +22,14 @@ internal fun dropOldTranslations(home: File = CloudDirs.home, version: String = 
     }
 }
 
-/** The longest wait before a repository that could not be loaded is tried again. */
+/** The longest wait before a repository that failed, wholly or in part, is tried again. */
 private const val MAX_RETRY_MS = 3_600_000L
 
 /**
  * Syncs the configured repositories and installs the configured plugins, so
- * the container needs no manual API calls. One repository failing must not
- * stop the others; it is tried again until it loads, as on a first start
- * without internet. Nothing is ever uninstalled here.
+ * the container needs no manual API calls. One repository or plugin failing must
+ * not stop the others; the repository is tried again until all of it is installed,
+ * as on a first start without internet. Nothing is ever uninstalled here.
  */
 suspend fun bootstrap(
     client: EngineClient,
@@ -54,20 +54,20 @@ suspend fun bootstrap(
     logPlugins(client)
     var wait = retryMs
     while (missing.isNotEmpty()) {
-        println("hless: ${missing.size} of ${repos.size} repositories not loaded, next try in ${wait / 60_000} min")
+        println("hless: ${missing.size} of ${repos.size} repositories not fully installed, next try in ${wait / 60_000} min")
         delay(wait)
         wait = minOf(wait * 2, MAX_RETRY_MS)
         missing = syncAll(client, missing)
     }
 }
 
-/** Returns the repositories that could not be loaded. */
+/** Returns the repositories to try again. */
 private suspend fun syncAll(client: EngineClient, repos: List<String>): List<String> = repos.filterIndexed { index, url ->
     if (index > 0) delay(2_000) // /repos/sync allows about one call every 2 s
     !syncAndInstall(client, url)
 }
 
-/** Returns whether the repository could be loaded. */
+/** Returns whether the repository could be loaded and every chosen plugin of it is installed. */
 internal suspend fun syncAndInstall(client: EngineClient, address: String): Boolean {
     // The engine knows a repository only by its resolved URL, not by the short code or link that led there.
     val url = try {
@@ -82,21 +82,21 @@ internal suspend fun syncAndInstall(client: EngineClient, address: String): Bool
         println("hless: repo $url catalog failed: ${e.message}")
         return false
     }
-    for (plugin in choosePlugins(catalog, Config.plugins)) {
-        if (plugin.installationId != null) {
-            println("hless: ${plugin.name} already installed")
-            continue
-        }
+    var allInstalled = true
+    // The ones already there are not logged one by one: this may run every hour, and logPlugins lists them.
+    for (plugin in choosePlugins(catalog, Config.plugins).filter { it.installationId == null }) {
         try {
             installWithConsent(client, url, plugin.internalName)
             println("hless: ${plugin.name} installed")
         } catch (e: EngineException) {
+            allInstalled = false
             println("hless: ${plugin.name} failed: ${e.code} ${e.message}")
         } catch (e: Exception) {
+            allInstalled = false
             println("hless: ${plugin.name} failed: ${e.message}")
         }
     }
-    return true
+    return allInstalled
 }
 
 /** The engine installs nothing from a repository before someone agreed to it once: configuring the repository was that. */

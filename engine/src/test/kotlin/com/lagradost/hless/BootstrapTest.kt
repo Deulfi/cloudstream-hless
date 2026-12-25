@@ -64,6 +64,8 @@ class BootstrapTest {
         private val autoUpdateFails: Boolean = false,
         /** The repositories that cannot be loaded, and how often. */
         private val unreachable: MutableMap<String, Int> = mutableMapOf(),
+        /** How many installs fail before one works. */
+        private var failingInstalls: Int = 0,
     ) : EngineClient by unusedEngine {
         val calls = mutableListOf<String>()
         var installedFrom: String? = null
@@ -85,6 +87,7 @@ class BootstrapTest {
             calls += "install:$internalName"
             installedFrom = repoUrl
             fail?.let { throw it }
+            if (failingInstalls-- > 0) throw EngineException(502, "download_failed", "no network")
             if (consentFirst && "consent" !in calls) throw EngineException(403, "consent_required", "consent first")
         }
         override suspend fun setAutoUpdate(enabled: Boolean) {
@@ -120,6 +123,13 @@ class BootstrapTest {
         bootstrap(client, autoUpdate = true, repos = listOf("https://one", "https://two"), retryMs = 1)
         assertEquals(listOf("autoUpdate:true", "install:a", "install:a"), client.calls)
         assertEquals("https://two", client.installedFrom)
+    }
+
+    @Test
+    fun `an extension that could not be installed is tried again`() = runBlocking {
+        val client = FakeClient(catalog = listOf(plugin("a"), plugin("b", installed = true)), failingInstalls = 2)
+        bootstrap(client, autoUpdate = true, repos = listOf("https://one"), retryMs = 1)
+        assertEquals(listOf("autoUpdate:true", "install:a", "install:a", "install:a"), client.calls)
     }
 
     @Test

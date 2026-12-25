@@ -271,6 +271,7 @@ class AddonServerTest {
             episodes = listOf(
                 EpisodeDto(data = "d1", name = "E1", season = 1, episode = 1),
                 EpisodeDto(data = "d2", season = 1, episode = 2),
+                EpisodeDto(data = "d1-dub", name = "E1 dub", season = 1, episode = 1, audio = "dub"),
             ),
         )
         val engine = FakeClient(providers = listOf(providerA), details = details)

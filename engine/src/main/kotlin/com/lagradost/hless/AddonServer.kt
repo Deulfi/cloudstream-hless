@@ -413,6 +413,8 @@ private suspend fun ApplicationCall.metaRoute(client: EngineClient, allowed: sus
 private fun videos(hless: HlessId, details: DetailsDto): List<JsonObject> =
     details.episodes
         .filter { it.episode != null }
+        // Sub and dub, or an episode a site lists twice, would get the same id.
+        .distinctBy { (it.season ?: 1) to it.episode }
         .map { ep ->
             buildJsonObject {
                 put("id", HlessId(hless.providerId, hless.url, ep.season ?: 1, ep.episode).encode())

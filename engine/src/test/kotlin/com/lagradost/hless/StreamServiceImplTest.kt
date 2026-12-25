@@ -2,7 +2,6 @@ package com.lagradost.hless
 
 import com.lagradost.macos.models.DetailsDto
 import com.lagradost.macos.models.EpisodeDto
-import com.lagradost.macos.models.LinksResponseDto
 import com.lagradost.macos.models.ProviderInfoDto
 import com.lagradost.macos.models.SearchResultDto
 import com.lagradost.macos.models.StreamLinkDto
@@ -63,17 +62,17 @@ class StreamServiceImplTest {
         }
         override suspend fun details(providerId: String, url: String, timeoutMs: Long): DetailsDto =
             details ?: DetailsDto(provider = providerId, url = url, name = "Test Movie", type = "Movie", movieData = "data-$providerId")
-        override suspend fun links(providerId: String, data: String): LinksResponseDto {
-            linkCalls.merge(providerId, 1, Int::plus)
-            linkData += data
-            linksDelayMs[providerId]?.let { delay(it) }
-            if (providerId in fail) throw IllegalStateException("boom")
-            return LinksResponseDto(provider = providerId, links = links[providerId].orEmpty())
-        }
         override suspend fun linksAsFound(
             providerId: String, data: String, onSubtitle: (SubtitleDto) -> Unit, onLink: (StreamLinkDto) -> Unit,
         ) {
-            val waits = trickleMs[providerId] ?: return links(providerId, data).links.forEach(onLink)
+            linkCalls.merge(providerId, 1, Int::plus)
+            linkData += data
+            val waits = trickleMs[providerId]
+            if (waits == null) {
+                linksDelayMs[providerId]?.let { delay(it) }
+                if (providerId in fail) throw IllegalStateException("boom")
+                return links[providerId].orEmpty().forEach(onLink)
+            }
             links.getValue(providerId).zip(waits).forEach { (link, wait) -> delay(wait); onLink(link) }
             if (providerId in fail) throw IllegalStateException("cut short")
         }
@@ -170,19 +169,34 @@ class StreamServiceImplTest {
     }
 
     @Test
-    fun `new titles are refused while too many providers are running, one that is being searched is not`() = runBlocking {
+    fun `with 160 providers a third title is still searched while two others are`() = runBlocking {
         val many = (1..160).map { provider("p$it") }
         val fake = FakeClient(
             providers = many,
             searchDelayMs = many.drop(1).associate { it.providerId to 60_000L },
             links = mapOf("p1" to listOf(link("https://p1.example/stream"))),
         )
+        val service = service(fake, deadlineMs = 5_000, minWaitMs = 100, quietMs = 100, gateHoldMs = 50)
+        for (id in listOf("tt0000014", "tt0000015", "tt0000016")) {
+            assertEquals(listOf("https://p1.example/stream"), service.streams("movie", id, Settings()).streams.map { it.url }, id)
+        }
+    }
+
+    @Test
+    fun `new titles are refused while too many are running, one that is being searched is not`() = runBlocking {
+        val many = (1..3).map { provider("p$it") }
+        val fake = FakeClient(
+            providers = many,
+            searchDelayMs = many.drop(1).associate { it.providerId to 60_000L },
+            links = mapOf("p1" to listOf(link("https://p1.example/stream"))),
+        )
         val service = service(fake, deadlineMs = 300, minWaitMs = 100, quietMs = 100)
-        service.streams("movie", "tt0000011", Settings())   // and all but the first provider stay running
+        // All but the first provider stay running.
+        for (n in listOf(11) + (101..109)) service.streams("movie", "tt0000${n.toString().padStart(3, '0')}", Settings())
         repeat(2) {
             val refused = service.streams("movie", "tt0000012", Settings())
             assertFalse(refused.complete)
-            assertTrue(refused.loading in 1..160, "${refused.loading}")   // the first title's: nothing was started for this one
+            assertTrue(refused.loading in 1..30, "${refused.loading}")   // the other titles': nothing was started for this one
         }
         assertEquals(listOf("https://p1.example/stream"), service.streams("movie", "tt0000011", Settings()).streams.map { it.url })
     }
@@ -325,6 +339,25 @@ class StreamServiceImplTest {
         assertEquals(1, result.streams.size)
         assertEquals("https://a.stream", result.streams[0].url)
         assertTrue("A Movie" in result.streams[0].description)
+    }
+
+    @Test
+    fun `a catalog title answers after the person's wait, and the slow hoster is there when it is opened again`() = runBlocking {
+        val fake = FakeClient(
+            providers = listOf(provider("a")),
+            links = mapOf("a" to listOf(link("https://fast.example/s"), link("https://slow.example/s"))),
+            trickleMs = mapOf("a" to listOf(50L, 2_000L)),
+        )
+        val service = service(fake, deadlineMs = 20_000)
+        val id = HlessId("a", "https://a/m1").encode()
+        val first = service.streams("movie", id, Settings(deadlineMs = 500))
+        assertEquals(listOf("https://fast.example/s"), first.streams.map { it.url })
+        assertFalse(first.complete)
+        assertEquals(1, first.loading)
+        val second = service.streams("movie", id, Settings())
+        assertEquals(2, second.streams.size)
+        assertTrue(second.complete)
+        assertEquals(1, fake.linkCalls["a"])
     }
 
     // ---- order, relevance, prefetch (the first answer should hold what matters)

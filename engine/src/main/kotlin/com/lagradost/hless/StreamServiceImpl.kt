@@ -11,8 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -96,6 +94,8 @@ class StreamServiceImpl(
         /** Set before it is [done]. */
         @Volatile var finishedAt: Long = 0L
         @Volatile var job: Job? = null
+        /** A catalog title's name, set before its links. */
+        @Volatile var title: String = ""
     }
 
     private data class TaskKey(val type: String, val id: StremioId, val providerId: String)
@@ -129,14 +129,17 @@ class StreamServiceImpl(
 
     private fun running() = tasks.values.count { !it.done }
 
+    /** Titles, not providers: with 100 providers a single title is 100 tasks. */
+    private fun titlesRunning() = tasks.entries.filter { !it.value.done }.distinctBy { it.key.id }.size
+
     override suspend fun streams(type: String, id: String, settings: Settings): StreamResult {
         val started = clock()
-        if (id.startsWith("hless:")) return hlessStreams(id, settings)
+        if (id.startsWith("hless:")) return hlessStreams(id, settings, started)
         val parsed = parseStremioId(type, id) ?: return StreamResult(emptyList(), true)
-        if (running() >= MAX_RUNNING && tasks.keys.none { it.id == parsed }) {
+        if (titlesRunning() >= MAX_TITLES && tasks.keys.none { it.id == parsed }) {
             // Every distinct title starts work at every provider; without a bound a client
             // asking for thousands of ids would exhaust memory and hammer the sites.
-            RateLimitedLog.log("overload", "hless: too many providers running, new titles are refused for now", 60_000L)
+            RateLimitedLog.log("overload", "hless: too many titles running, new titles are refused for now", 60_000L)
             return StreamResult(emptyList(), false, loading = running())
         }
         if (settings.serverProxy) MediaFlow.wake(scope)
@@ -203,23 +206,29 @@ class StreamServiceImpl(
     private fun relevantOf(wanted: List<ProviderTask>): List<ProviderTask> =
         wanted.filter { it.usefulness != Usefulness.DORMANT }.ifEmpty { wanted }
 
-    /** hless ids: one provider's title. Nothing is shared here: details and links are fetched per request. */
-    private suspend fun hlessStreams(id: String, settings: Settings): StreamResult {
+    /** hless ids: one provider's title. Waits for all its links, but no longer than the person's wait. */
+    private suspend fun hlessStreams(id: String, settings: Settings, started: Long): StreamResult {
         val hless = HlessId.decode(id) ?: return StreamResult(emptyList(), true)
         val provider = providers.get().firstOrNull { it.providerId == hless.providerId }
         if (provider == null || !askProvider(provider, settings.rank)) return StreamResult(emptyList(), true)
         if (settings.serverProxy) MediaFlow.wake(scope)
+        val fresh = ProviderTask(provider, Usefulness.UNKNOWN, turn = 0, clock(), failing = false, startAfter = emptyList())
+        val task = shared(TaskKey("hless", StremioId(id), hless.providerId), fresh) { runCatalogTitle(it, hless) }
+        val deadline = started + (settings.deadlineMs ?: deadlineMs)
+        while (!task.done && clock() < deadline + if (task.hasLinks) 0L else emptyWaitMs) delay(POLL_MS)
+        val complete = task.done   // read before the result, which is final once it is done
+        val rendered = renderStreams(listOfNotNull(task.result), task.title, null, settings, MediaFlow::wrap)
+        return StreamResult(sealed(rendered.streams, settings), complete, loading = if (complete) 0 else 1)
+    }
+
+    private suspend fun runCatalogTitle(task: ProviderTask, hless: HlessId) = finishing(task) {
         val details = client.details(hless.providerId, hless.url, timeoutMs = 20_000)
         val data = if (hless.episode != null) pickEpisode(details, hless.season ?: 1, hless.episode)?.data
         else details.movieData ?: details.episodes.singleOrNull()?.data
-        if (data == null) return StreamResult(emptyList(), true)
-        val response = client.links(hless.providerId, data)
-        val items = coroutineScope { response.links.map { async { probed(it) } }.awaitAll() }
-        val title = if (hless.episode != null) "${details.name} ${episodeTag(hless.season, hless.episode)}" else details.name
-        val rendered = renderStreams(
-            listOf(ProviderResult(provider.ref(), items, response.subtitles)), title, null, settings, MediaFlow::wrap,
-        )
-        return StreamResult(sealed(rendered.streams, settings), true)
+        if (data == null) return@finishing
+        task.title = if (hless.episode != null) "${details.name} ${episodeTag(hless.season, hless.episode)}" else details.name
+        task.phase = Phase.LINKS
+        fetchLinks(task, data) {}
     }
 
     /** The streams with the server's MediaFlow URLs sealed. */
@@ -232,7 +241,7 @@ class StreamServiceImpl(
      * links: they expire within minutes, long before the episode is over. Not under load.
      */
     private fun prefetchNext(type: String, id: StremioId, info: TitleInfo, answered: List<ProviderTask>) {
-        if (id.season == null || id.episode == null || running() >= MAX_RUNNING / 2) return
+        if (id.season == null || id.episode == null || titlesRunning() >= MAX_TITLES / 2) return
         val next = id.copy(episode = id.episode + 1)
         for (task in answered.filter { it.hasLinks }) {
             val providerId = task.provider.providerId
@@ -268,15 +277,18 @@ class StreamServiceImpl(
         info: TitleInfo,
         startAfter: List<ProviderTask>,
     ): ProviderTask {
+        val fresh = ProviderTask(provider, usefulness, turn, clock(), stats.isFailing(provider.name), startAfter)
+        return shared(TaskKey(type, id, provider.providerId), fresh) { runProvider(it, type, id, info) }
+    }
+
+    /** The running or finished task under [key], or else [fresh], started with [work]. */
+    private fun shared(key: TaskKey, fresh: ProviderTask, work: suspend (ProviderTask) -> Unit): ProviderTask {
         val now = clock()
-        val fresh = ProviderTask(provider, usefulness, turn, now, stats.isFailing(provider.name), startAfter)
-        val chosen = tasks.compute(TaskKey(type, id, provider.providerId)) { _, current ->
-            if (current != null && isFresh(current, now)) current else fresh
-        }!!
+        val chosen = tasks.compute(key) { _, current -> if (current != null && isFresh(current, now)) current else fresh }!!
         if (chosen === fresh) {
             // Undispatched: the task takes a free search place right here, so the first ones go to
             // the providers that were started first.
-            fresh.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { runProvider(fresh, type, id, info) }
+            fresh.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { work(fresh) }
         }
         return chosen
     }
@@ -346,35 +358,41 @@ class StreamServiceImpl(
                 stats.record(provider.name, outcome)
             }
         }
-        try {
-            withTimeout(providerTimeoutMs) {
-                val data = withSearchPlace(task.turn, { task.queued = it }) { place ->
-                    resolveData(place, provider.providerId, type, id, info, matches, place::take) {
-                        // Having the title is not enough: what counts is whether links come of it.
-                        if (it == SearchOutcome.HIT) found = true else record(it)
-                    }
+        finishing(task, onFail = { record(SearchOutcome.FAIL) }) {
+            val data = withSearchPlace(task.turn, { task.queued = it }) { place ->
+                resolveData(place, provider.providerId, type, id, info, matches, place::take) {
+                    // Having the title is not enough: what counts is whether links come of it.
+                    if (it == SearchOutcome.HIT) found = true else record(it)
                 }
-                if (data == null) {
-                    if (found) record(SearchOutcome.MISS)   // another film, or not this episode
-                    return@withTimeout
-                }
-                task.phase = Phase.LINKS
-                task.lastActivityAt = clock()
-                fetchLinks(task, data) { record(SearchOutcome.HIT) }
-                if (!task.hasLinks) record(SearchOutcome.FAIL)
             }
+            if (data == null) {
+                if (found) record(SearchOutcome.MISS)   // another film, or not this episode
+                return@finishing
+            }
+            task.phase = Phase.LINKS
+            task.lastActivityAt = clock()
+            fetchLinks(task, data) { record(SearchOutcome.HIT) }
+            if (!task.hasLinks) record(SearchOutcome.FAIL)
+        }
+    }
+
+    /** Does a task's [work] within the time limit, logs what goes wrong and marks the task done whatever happens. */
+    private suspend fun finishing(task: ProviderTask, onFail: () -> Unit = {}, work: suspend () -> Unit) {
+        val provider = task.provider
+        try {
+            withTimeout(providerTimeoutMs) { work() }
         } catch (e: TimeoutCancellationException) {
             if (task.queued) {
                 // Never asked: the line for the search places was too long, not the provider's fault.
                 println("hless: ${provider.name} timed out waiting for a search place")
             } else {
-                record(SearchOutcome.FAIL)
+                onFail()
                 println("hless: ${provider.name} timed out")
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            record(SearchOutcome.FAIL)
+            onFail()
             val code = (e as? EngineException)?.code
             println("hless: ${provider.name} failed: ${e.javaClass.simpleName}${code?.let { " ($it)" }.orEmpty()}")
         } finally {
@@ -488,7 +506,7 @@ class StreamServiceImpl(
         private const val TASK_TTL = 5 * 60_000L
         private const val EMPTY_TTL = 30_000L
         private const val PROBE_BUDGET_MS = 4_000L
-        private const val MAX_RUNNING = 150
+        private const val MAX_TITLES = 10
         private const val MAX_TASKS = 1_000
         private const val POLL_MS = 100L
         private const val SEARCH_GATE = 6

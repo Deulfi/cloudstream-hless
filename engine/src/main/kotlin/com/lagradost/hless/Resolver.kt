@@ -65,8 +65,8 @@ suspend fun resolveData(
     }
     onOutcome(if (answer.entries.isNotEmpty()) SearchOutcome.HIT else SearchOutcome.MISS)
 
+    var failure: Exception? = null
     for (entry in answer.entries) {
-        if (cached == null) cache.store(key(entry.kind), providerId, entry.url)
         val details = try {
             client.details(providerId, entry.url, CALL_TIMEOUT_MS)
         } catch (e: CancellationException) {
@@ -74,15 +74,21 @@ suspend fun resolveData(
         } catch (e: Exception) {
             // Whatever went wrong, the site may have moved: the next request searches again.
             cache.forget(key(entry.kind), providerId)
-            if (e is EngineException && (e.status == 404 || e.code == NO_DATA)) return null
-            throw e
+            // Another film of the same name may still be the right one.
+            if (failure == null) failure = e
+            continue
         }
         // Many sites give the year only on the title's own page. The rule is pickMatches': two or
         // more years off is another film (a 2019 talk called "Matrix"). Not for series, where
         // sites often give a season's year.
         val anotherFilm = type == "movie" && !id.isKitsu && isAnotherYear(details.year, info.year)
-        if (!anotherFilm) return pickData(details, entry, id, info)
+        if (!anotherFilm) {
+            if (cached == null) cache.store(key(entry.kind), providerId, entry.url)
+            return pickData(details, entry, id, info)
+        }
     }
+    // Not remembered as missing: the page that failed may have been the right one.
+    failure?.let { if (it is EngineException && (it.status == 404 || it.code == NO_DATA)) return null else throw it }
     // Not listed, or only as other films of the same name.
     cache.store(key(if (id.season == null || answer.wholeSeries) EntryKind.SERIES else EntryKind.EPISODE), providerId, null)
     return null
