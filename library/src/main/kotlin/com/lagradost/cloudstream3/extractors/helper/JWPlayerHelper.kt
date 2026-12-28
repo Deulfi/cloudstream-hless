@@ -2,7 +2,6 @@ package com.lagradost.cloudstream3.extractors.helper
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.api.Log
-import com.lagradost.cloudstream3.Prerelease
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
@@ -151,10 +150,11 @@ object JwPlayerHelper {
      * Quotes the bare keys [strings] (`file:` → `"file":`) so the script parses as JSON.
      * String literals are matched first and kept as they are, so keys that are already
      * quoted and text inside values (`".../file/..."`, `"a file: b"`) never change.
+     * The literal's pattern keeps nothing to go back to, so a long one doesn't use up the stack.
      */
     private fun String.addMarks(vararg strings: String): String {
         val keys = strings.joinToString("|") { Regex.escape(it) }
-        return Regex(""""(?:[^"\\]|\\.)*"|(?<=[{,\s])($keys)(?=\s*:)""").replace(this) { match ->
+        return Regex(""""[^"\\]*+(?:\\.[^"\\]*+)*+"|(?<=[{,\s])($keys)(?=\s*:)""").replace(this) { match ->
             val key = match.groups[1]?.value
             if (key != null) "\"$key\"" else match.value
         }

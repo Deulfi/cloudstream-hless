@@ -37,7 +37,9 @@ def call(base, token, path, params=None, body=None, timeout=30):
         request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode())
+            text = response.read().decode()
+            # A stream is one JSON event per line.
+            return [json.loads(line) for line in text.splitlines()] if path.endswith("/stream") else json.loads(text)
     except urllib.error.HTTPError as error:
         try:
             payload = json.loads(error.read().decode())
@@ -58,7 +60,12 @@ def check(base, token, provider, query, timeout):
     """Returns (search, details, links, failure) cells for one provider."""
     pid = provider["providerId"]
     try:
-        results = call(base, token, "/search", {"q": query, "plugins": pid}, timeout=timeout)
+        events = call(base, token, "/search/stream", {"q": query, "plugins": pid}, timeout=timeout)
+        for event in events:
+            if event["type"] == "provider_error":
+                failure = event.get("failure") or {}
+                raise EngineError(0, failure.get("code") or event.get("error"), failure.get("remoteStatus"))
+        results = [r for event in events for r in event["results"]]
     except EngineError as error:
         return "-", "-", "-", "search: " + describe(error)
     if not results:

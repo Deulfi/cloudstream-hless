@@ -6,7 +6,7 @@ import android.util.Base64
 import java.io.File
 import kotlin.test.*
 
-/** Android API contracts the stubs must honor (plan T6.4/T6.5, fact-check N06/N07). */
+/** Android API contracts the stubs must honor. */
 class AndroidStubConformanceTest {
     @BeforeTest fun before() = ExtensionTestSupport.resetHome()
 
@@ -30,7 +30,28 @@ class AndroidStubConformanceTest {
         assertEquals(listOf("q"), built.getQueryParameterNames().toList())
     }
 
-    /** ENG-11: a scraped URL that ends in a line break keeps its scheme and host, as on Android. */
+    @Test fun `adding a parameter keeps the rest of the address as written`() {
+        fun added(address: String) = Uri.parse(address).buildUpon().appendQueryParameter("dl", "1").build().toString()
+        assertEquals("https://cdn.example/My%20Show/ep%5B1%5D.mp4?token=a%2Bb&dl=1",
+            added("https://cdn.example/My%20Show/ep%5B1%5D.mp4?token=a%2Bb"))
+        assertEquals("https://cdn.example/v/abc:def,1/x=1/?dl=1", added("https://cdn.example/v/abc:def,1/x=1/"))
+        assertEquals("https://cdn.example/a?flag&e=1==&dl=1#part%202", added("https://cdn.example/a?flag&e=1==#part%202"))
+        // Text given to the builder is still encoded.
+        assertEquals("https://h.invalid/a%20b#c%20d", Uri.parse("https://h.invalid").buildUpon().path("/a b").fragment("c d").build().toString())
+    }
+
+    @Test fun `uri path and fragment are decoded, and available as written`() {
+        val uri = Uri.parse("https://h.invalid/a%2Fb/c%20d?q=a%2Fb#x%20y")
+        assertEquals("/a/b/c d", uri.getPath())
+        assertEquals(listOf("a/b", "c d"), uri.getPathSegments())
+        assertEquals("c d", uri.getLastPathSegment())
+        assertEquals("x y", uri.getFragment())
+        assertEquals("/a%2Fb/c%20d", uri.getEncodedPath())
+        assertEquals("q=a%2Fb", uri.getEncodedQuery())
+        assertEquals("x%20y", uri.getEncodedFragment())
+    }
+
+    /** A scraped URL that ends in a line break keeps its scheme and host, as on Android. */
     @Test fun `uri keeps scheme and host when the string has a line break`() {
         for (end in listOf("\n", "\r\n")) {
             val uri = Uri.parse("https://example.com/watch?id=1$end")
@@ -122,6 +143,59 @@ class AndroidStubConformanceTest {
         assertFailsWith<PolicyException> { policy.requireRepository("https://b.invalid/repo.json", userInitiated = true) }
     }
 
+    @Test fun `the Android version is there and names the API the host types follow`() {
+        // Extensions read these as static fields of the nested classes.
+        assertEquals(35, android.os.Build.VERSION::class.java.getField("SDK_INT").getInt(null))
+        assertEquals("15", android.os.Build.VERSION::class.java.getField("RELEASE").get(null))
+        assertEquals("android.os.Build\$VERSION", android.os.Build.VERSION::class.java.name)
+        assertEquals(26, android.os.Build.VERSION_CODES::class.java.getField("O").getInt(null))
+        assertTrue(CompatibilityAssessment.hostProvides("android/os/Build\$VERSION"))
+    }
+
+    /** A missing one stops an extension with NoSuchFieldError while it loads: many describe the device to themselves then. */
+    @Test fun `every field Android's Build declares can be read`() {
+        val build = android.os.Build::class.java
+        for (name in listOf("BOARD", "BOOTLOADER", "BRAND", "CPU_ABI", "CPU_ABI2", "DEVICE", "DISPLAY", "FINGERPRINT", "HARDWARE",
+            "HOST", "ID", "MANUFACTURER", "MODEL", "ODM_SKU", "PRODUCT", "RADIO", "SERIAL", "SKU", "SOC_MANUFACTURER", "SOC_MODEL",
+            "TAGS", "TYPE", "UNKNOWN", "USER")) {
+            val field = build.getField(name)
+            assertTrue(java.lang.reflect.Modifier.isStatic(field.modifiers), name)
+            assertEquals(String::class.java, field.type, name)
+            assertNotNull(field.get(null), name)
+        }
+        assertEquals(Long::class.javaPrimitiveType, build.getField("TIME").type)
+        for (name in listOf("SUPPORTED_ABIS", "SUPPORTED_32_BIT_ABIS", "SUPPORTED_64_BIT_ABIS")) {
+            assertEquals(Array<String>::class.java, build.getField(name).type, name)
+        }
+        assertEquals("unknown", build.getMethod("getSerial").invoke(null))
+    }
+
+    @Test fun `extensions that ask whether this is a TV learn that it isn't`() {
+        val service = Context().getSystemService("uimode") as android.app.UiModeManager
+        assertEquals(1, service.getCurrentModeType())
+    }
+
+    @Test fun `colors are the numbers Android computes`() {
+        val color = android.graphics.Color::class.java
+        assertEquals(0xFF336699.toInt(), color.getMethod("parseColor", String::class.java).invoke(null, "#336699"))
+        assertEquals(0x80336699.toInt(), android.graphics.Color.parseColor("#80336699"))
+        assertEquals(android.graphics.Color.CYAN, android.graphics.Color.parseColor("Aqua"))
+        assertEquals(0xFF010203.toInt(), android.graphics.Color.rgb(1, 2, 3))
+        assertEquals(android.graphics.Color.WHITE, android.graphics.Color.argb(1f, 1f, 1f, 1f))
+        assertEquals(0x80, android.graphics.Color.alpha(0x80336699.toInt()))
+        assertEquals(listOf(0x33, 0x66, 0x99), 0x80336699.toInt().let {
+            listOf(android.graphics.Color.red(it), android.graphics.Color.green(it), android.graphics.Color.blue(it))
+        })
+        for (malformed in listOf("", "#12345", "#zz3366", "no such color")) {
+            assertFailsWith<IllegalArgumentException>(malformed) { android.graphics.Color.parseColor(malformed) }
+        }
+    }
+
+    @Test fun `the browser's own user agent is there before any page`() {
+        val agent = android.webkit.WebSettings::class.java.getMethod("getDefaultUserAgent", Context::class.java).invoke(null, Context())
+        assertEquals(android.webkit.WebView(Context()).getSettings().getUserAgentString(), agent)
+    }
+
     /** #69: UI and package types that popular extensions reach while loading or searching. */
     @Test fun `typefaces keep family and style like Android`() {
         assertEquals(android.graphics.Typeface.NORMAL, android.graphics.Typeface.DEFAULT.getStyle())
@@ -203,5 +277,139 @@ class AndroidStubConformanceTest {
         assertEquals(listOf(context.getPackageName()), packages.getInstalledPackages(0).map { it.packageName })
         assertEquals(android.content.pm.PackageManager.PERMISSION_DENIED, packages.checkPermission("android.permission.INTERNET", "org.videolan.vlc"))
         assertEquals(context.getPackageName(), android.content.ContextWrapper(context).getPackageManager().getPackageInfo(context.getPackageName(), 0).packageName)
+    }
+
+    @Test fun `uri tells a host from a path the way Android does`() {
+        val relative = Uri.parse("//cdn.example/x.mp4")
+        assertEquals("cdn.example", relative.getHost())
+        assertEquals("/x.mp4", relative.getPath())
+        assertNull(relative.getScheme())
+        assertEquals("//cdn.example/x.mp4?q=1", relative.buildUpon().appendQueryParameter("q", "1").build().toString())
+
+        val path = Uri.parse("watch/12")
+        assertNull(path.getHost())
+        assertNull(path.getAuthority())
+        assertEquals("watch/12", path.getPath())
+        assertEquals("fallback", path.getHost() ?: "fallback")
+        assertSame(path, path.normalizeScheme())
+
+        assertEquals("", Uri.parse("?q=1").getPath())
+        assertEquals("1", Uri.parse("?q=1").getQueryParameter("q"))
+        assertEquals("", Uri.parse("#part").getPath())
+
+        val opaque = Uri.parse("mailto:a@b.example")
+        assertNull(opaque.getHost())
+        assertEquals("mailto:a@b.example", opaque.buildUpon().build().toString())
+        assertEquals("https://x.example/a", Uri.parse("HTTPS://x.example/a").normalizeScheme().toString())
+        assertEquals("/tmp/a", Uri.parse("file:///tmp/a").buildUpon().build().getPath())
+    }
+
+    @Test fun `a path given to the uri builder never joins the host name`() {
+        fun built(path: String) = Uri.Builder().scheme("https").authority("x.com").path(path).build()
+        assertEquals("https://x.com/a/b", built("a/b").toString())
+        assertEquals("https://x.com/a/b", built("/a/b").toString())
+        assertEquals("https://x.com", built("").toString())
+        assertEquals("x.com", built("a/b").getHost())
+    }
+
+    @Test fun `a kept preferences editor starts empty after each commit`() {
+        val prefs = Context(File(CloudDirs.extensionDataDir, "kept-editor")).getSharedPreferences("s", 0)
+        val kept = prefs.edit()
+        kept.putString("token", "old").apply()
+        prefs.edit().putString("token", "new").apply()
+        kept.putString("other", "x").apply()
+        assertEquals("new", prefs.getString("token", null))
+        kept.clear().apply()
+        prefs.edit().putString("token", "newer").apply()
+        kept.putString("other", "y").apply()
+        assertEquals("newer", prefs.getString("token", null))
+        assertEquals("y", prefs.getString("other", null))
+    }
+
+    @Test fun `the device id is random, kept, and another one for each extension`() {
+        fun id(extension: String) = android.provider.Settings.Secure.getString(
+            Context(File(CloudDirs.extensionDataDir, extension)).getContentResolver(), android.provider.Settings.Secure.ANDROID_ID)
+        val first = assertNotNull(id("one"))
+        assertTrue(first.matches(Regex("[0-9a-f]{16}")), first)
+        assertEquals(first, id("one"))
+        assertNotEquals(first, id("two"))
+        assertNull(android.provider.Settings.Secure.getString(Context().getContentResolver(), "bluetooth_name"))
+        assertEquals(3, android.provider.Settings.Global.getInt(null, "airplane_mode_on", 3))
+    }
+
+    @Test fun `a content resolver opens files and has no other content`() {
+        val context = Context(File(CloudDirs.extensionDataDir, "resolver"))
+        val file = File(context.getFilesDir(), "a b.txt")
+        val resolver = context.getContentResolver()
+        resolver.openOutputStream(Uri.parse("file://${file.path.replace(" ", "%20")}"))!!.use { it.write("hello".toByteArray()) }
+        assertEquals("hello", file.readText())
+        assertFailsWith<java.io.FileNotFoundException> { resolver.openInputStream(Uri.parse("content://media/external/video/1")) }
+    }
+
+    @Test fun `an LruCache drops what was used longest ago`() {
+        val dropped = mutableListOf<String>()
+        val cache = object : android.util.LruCache<String, String>(5) {
+            override fun sizeOf(key: String, value: String) = value.length
+            override fun entryRemoved(evicted: Boolean, key: String, oldValue: String, newValue: String?) { dropped += "$key:$evicted" }
+            override fun create(key: String) = if (key == "made") "m" else null
+        }
+        cache.put("a", "11"); cache.put("b", "22"); assertEquals("11", cache.get("a"))
+        cache.put("c", "33")
+        assertNull(cache.get("b"))
+        assertEquals(listOf("b:true"), dropped)
+        assertEquals("m", cache.get("made"))
+        assertEquals(5, cache.size())
+        cache.put("a", "1"); assertEquals("a:false", dropped.last())
+        cache.evictAll()
+        assertEquals(0, cache.size())
+        assertFailsWith<IllegalArgumentException> { android.util.LruCache<String, String>(0) }
+    }
+
+    @Test fun `an atomic file keeps the old content until a write is finished`() {
+        val file = File(CloudDirs.extensionDataDir, "atomic/state.json")
+        val atomic = android.util.AtomicFile(file)
+        atomic.finishWrite(atomic.startWrite().also { it.write("one".toByteArray()) })
+        atomic.failWrite(atomic.startWrite().also { it.write("two".toByteArray()) })
+        assertEquals("one", String(atomic.readFully()))
+    }
+
+    @Test fun `work given to a view or an activity runs on the main looper`() {
+        val main = android.os.Looper.getMainLooper()
+        val seen = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+        val report = Runnable { seen += android.os.Looper.myLooper() === main }
+        android.view.View(null).postDelayed(report, 1)
+        android.app.Activity().runOnUiThread(report)
+        repeat(2) { assertEquals(true, seen.poll(5, java.util.concurrent.TimeUnit.SECONDS)) }
+        val page: android.view.View = android.webkit.WebView(null)
+        assertNull((page as android.webkit.WebView).getUrl())
+    }
+
+    @Test fun `HTML becomes the text Android makes of it`() {
+        fun text(html: String, flags: Int = 0) = android.text.Html.fromHtml(html, flags).toString()
+        assertEquals("One & two\nthree\n\nFour\n\n", text("<p>One &amp;  <b>two</b><br>\n three</p><p>Four</p>"))
+        assertEquals("One\nTwo\n", text("<p>One</p><p>Two</p>", android.text.Html.FROM_HTML_MODE_COMPACT))
+        assertEquals("plain", text(" plain"))
+        assertEquals("", text(""))
+        assertEquals("&lt;a&gt; &amp; &#233;", android.text.Html.escapeHtml("<a> & \u00e9"))
+        val built = android.text.SpannableStringBuilder("ab").append("cd").insert(0, "x").delete(1, 2)
+        built.setSpan(Any(), 0, 1, 33)
+        assertEquals("xbcd", built.toString())
+        assertEquals(4, built.length)
+        assertEquals(0, built.getSpans(0, 4, Any::class.java).size)
+    }
+
+    @Test fun `the device is an ordinary one that is online and can play everything`() {
+        val context = Context()
+        assertTrue(context.getResources().getDisplayMetrics().density > 0f)
+        assertEquals(1, context.getResources().getConfiguration().uiMode)
+        val connections = assertNotNull(context.getSystemService(android.net.ConnectivityManager::class.java))
+        val network = assertNotNull(connections.getNetworkCapabilities(connections.getActiveNetwork()))
+        assertTrue(network.hasCapability(12) && network.hasTransport(1) && !network.hasTransport(4))
+        val types = android.media.MediaCodecList(0).getCodecInfos().flatMap { it.getSupportedTypes().toList() }
+        assertTrue("video/hevc" in types && "video/av01" in types)
+        assertNull(context.getPackageManager().getPackageArchiveInfo("/tmp/x.apk", 0))
+        assertEquals("CloudStream", context.getApplicationInfo().loadLabel(context.getPackageManager()))
+        assertEquals(android.content.pm.PackageManager.PERMISSION_DENIED, context.checkSelfPermission("android.permission.CAMERA"))
+        assertTrue(android.os.StatFs(CloudDirs.home.path).getAvailableBytes() > 0)
     }
 }

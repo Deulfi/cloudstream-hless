@@ -11,9 +11,13 @@ data class SolveCallbackRequestDto(
     val userAgent: String? = null,
 )
 
-/** POST /solve-failed: the app's solver gave up on this task (ENG-16). */
+/** POST /solve-failed: the app's solver gave up on this task. */
 @Serializable
 data class SolveFailedRequestDto(val taskId: String)
+
+/** POST /solve-passed: the person answered this site's check in the app. */
+@Serializable
+data class SolvePassedRequestDto(val targetUrl: String)
 
 /** GET /solve/pending entry. */
 @Serializable

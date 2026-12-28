@@ -1,6 +1,5 @@
 package com.lagradost.macos
 
-import com.googlecode.d2j.dex.Dex2jar
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.plugins.BasePlugin
@@ -31,7 +30,7 @@ interface UnsupportedFeatureSink {
 /**
  * Extension runtime (Architecture.md §3.2):
  *
- * committed receipt → verified source bytes → dex2jar (cache keyed by source
+ * committed receipt → verified source bytes → translation (cache keyed by source
  * digest + translation profile, reused only when its digest matches the
  * receipt) → [VerifiedClassLoader] over in-memory verified bytes → staged
  * registration → atomic publication of a generation.
@@ -41,7 +40,7 @@ interface UnsupportedFeatureSink {
  */
 object PluginBridge {
     /** Bump whenever dex2jar options, the translator or the android.* stub ABI change. */
-    const val TRANSLATION_PROFILE = "d2j-2.4/reuse-topo-sync-nodebug/stubs-7/host-abi-2/repro-1/guard-2"
+    const val TRANSLATION_PROFILE = "d2j-2.4/reuse-topo-sync-nodebug/stubs-7/host-abi-2/repro-1/guard-3/frames-1/standins-1"
     private const val RETIRE_DRAIN_MS = 30_000L
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -57,13 +56,13 @@ object PluginBridge {
         val extractors: List<ExtractorApi>,
         val jarHashes: List<String>,
         val unsupportedFeatures: List<String>,
-        /** Static host-compatibility evidence (RT-05); null for worker-hosted stubs. */
+        /** Static host-compatibility evidence; null for worker-hosted stubs. */
         val compatibility: CapabilityReport? = null,
-        /** The extension's own preferences (RT-15); null for worker-hosted stubs, whose worker holds it. */
+        /** The extension's own preferences; null for worker-hosted stubs, whose worker holds it. */
         internal val preferences: ExtensionPreferenceStore? = null,
     ) {
         internal val activeCalls = AtomicInteger(0)
-        /** Set before draining; leases taken after it are refused (T3.19). */
+        /** Set before draining; leases taken after it are refused. */
         @Volatile internal var retired = false
         val extractorCount: Int get() = extractors.size
     }
@@ -120,7 +119,7 @@ object PluginBridge {
             }
         }
         require(!pluginClassName.isNullOrBlank()) { "Missing plugin class in manifest" }
-        // Android builds an AssetManager over the artifact and sets plugin.resources before load (RT-13).
+        // Android builds an AssetManager over the artifact and sets plugin.resources before load.
         val resources = if (requiresResources || resourceTable != null || assets.isNotEmpty()) {
             val table = resourceTable?.let { bytes ->
                 try { ResourceTable.parse(bytes) } catch (failure: IllegalArgumentException) {
@@ -131,11 +130,9 @@ object PluginBridge {
         } else null
         require(dexEntries.isNotEmpty() && dexEntries.keys.toList() == (1..dexEntries.size).toList()) { "Incomplete DEX set" }
 
-        val expected = record.jarHashes.takeIf { reuseTranslation && it.size == dexEntries.size }
         // Methods too large to translate within a worker's memory become throwing stubs (TranslationGuard).
-        val translations = dexEntries.values.mapIndexed { index, dex ->
-            translate(record.artifactHash, index, dex, expected?.get(index))
-        }
+        val translations = translate(record.artifactHash, dexEntries.values.toList(),
+            record.jarHashes.takeIf { reuseTranslation && it.size == dexEntries.size })
         val jars = translations.map { it.bytes }
         val oversized = translations.map { it.oversized }
         val jarHashes = jars.map(ArtifactDigest::sha256)
@@ -172,9 +169,9 @@ object PluginBridge {
         ProviderOverrides.apply(registration.providers)
         return LoadedPlugin(record.id, record.generation, record.artifactHash, manifestName, instance,
             registration.providers.toList(), registration.extractors.toList(), jarHashes,
-            registration.unsupported.toList() + oversized.flatten().take(16).map { "${it.label} (too large to translate)" } +
+            registration.unsupported.toList() + oversized.flatten().take(16).map { it.label + TOO_LARGE } +
                 listOfNotNull("Android settings screens".takeIf { hasAndroidUi },
-                    // Workers serve WebViews through the app's WebKit (RT-14); an
+                    // Workers serve WebViews through the app's WebKit; an
                     // engine without that host (in-process development) cannot.
                     "Sources that run JavaScript in an Android WebView".takeIf {
                         WebViewSessions.transport == null &&
@@ -185,43 +182,67 @@ object PluginBridge {
                 runCatching { PreferenceSchemaScanner.scan(jars) }.getOrDefault(PreferenceSchema())))
     }
 
+    private const val TOO_LARGE = " (too large to translate)"
+
+    /** Of an extension's [unsupportedFeatures], the methods left out for their size, as `Class.method`. */
+    internal fun partsTooLarge(unsupportedFeatures: List<String>): List<String> =
+        unsupportedFeatures.filter { it.endsWith(TOO_LARGE) }.map { it.removeSuffix(TOO_LARGE) }
+
     /** One translated DEX: the JAR, the methods stubbed because they were too
      * large to translate, and whether the JAR was the cached one. */
     internal class Translation(val bytes: ByteArray, val oversized: List<TranslationGuard.Oversized>, val reused: Boolean)
 
-    /** Returns JAR bytes. A cached file is reused only when its digest equals the
-     * receipt's; otherwise it is rebuilt from the verified DEX bytes. The scan for
-     * methods too large to translate runs only when translating, or once for a
-     * cached JAR saved before its result was kept beside it. */
-    private fun translate(sourceHash: String, index: Int, dex: ByteArray, expectedHash: String?): Translation {
+    /** One DEX file, converted: a JAR that fits this host, and the methods in it that were too large. */
+    internal class Converted(val jar: ByteArray, val oversized: List<TranslationGuard.Oversized>)
+
+    /** Converts an extension's DEX files. They belong together: what one of
+     * them lacks may be in another, and only what none has is filled in. */
+    internal fun convert(dexes: Collection<ByteArray>): List<Converted> {
+        val parents = TranslationGuard.parents(dexes)
+        val oversized = mutableListOf<List<TranslationGuard.Oversized>>()
+        val classes = dexes.map { dex ->
+            val translated = TranslationGuard.translate(dex, parents)
+            oversized += translated.untranslated
+            HostAbiAdapter.adapt(translated.jar)
+        }
+        StandIns.fill(classes)
+        return classes.mapIndexed { index, entries -> Converted(reproducibleJar(entries), oversized[index]) }
+    }
+
+    /** Returns JAR bytes. Cached files are reused only when every one's digest
+     * equals the receipt's; otherwise all are rebuilt from the verified DEX
+     * bytes. The scan for methods too large to translate runs only when
+     * translating, or once for a cached JAR saved before its result was kept
+     * beside it. */
+    private fun translate(sourceHash: String, dexes: List<ByteArray>, expectedHashes: List<String>?): List<Translation> {
         val key = ArtifactDigest.sha256("$sourceHash:$TRANSLATION_PROFILE".toByteArray())
-        val name = if (index == 0) key else "${key}_${index + 1}"
-        val target = File(CloudDirs.pluginCacheDir, "$name.jar").toPath()
+        val names = dexes.indices.map { if (it == 0) key else "${key}_${it + 1}" }
+        val targets = names.map { File(CloudDirs.pluginCacheDir, "$it.jar").toPath() }
         // Named so the cache's clean-up keeps it with its JAR (ArtifactStore).
-        val oversizedFile = File(CloudDirs.pluginCacheDir, "${name}_oversized.json").toPath()
-        val lock = translationLocks.computeIfAbsent(target.toString()) { Any() }
+        val oversizedFiles = names.map { File(CloudDirs.pluginCacheDir, "${it}_oversized.json").toPath() }
+        val lock = translationLocks.computeIfAbsent(key) { Any() }
         synchronized(lock) {
-            if (expectedHash != null && Files.isRegularFile(target, NOFOLLOW_LINKS) && Files.size(target) <= MAX_EXPANDED_BYTES) {
-                val cached = Files.readAllBytes(target)
-                if (ArtifactDigest.sha256(cached) == expectedHash) {
-                    val oversized = readOversized(oversizedFile) ?: TranslationGuard.scan(dex).also { writeOversized(oversizedFile, it) }
-                    return Translation(cached, oversized, reused = true)
+            if (expectedHashes != null && targets.all { Files.isRegularFile(it, NOFOLLOW_LINKS) && Files.size(it) <= MAX_EXPANDED_BYTES }) {
+                val cached = targets.map(Files::readAllBytes)
+                if (cached.map(ArtifactDigest::sha256) == expectedHashes) return cached.mapIndexed { index, jar ->
+                    val oversized = readOversized(oversizedFiles[index])
+                        ?: TranslationGuard.scan(dexes[index]).also { writeOversized(oversizedFiles[index], it) }
+                    Translation(jar, oversized, reused = true)
                 }
-                DaemonLog.warn("plugin.jar_rebuilt", mapOf("artifact" to sourceHash, "index" to index))
+                DaemonLog.warn("plugin.jar_rebuilt", mapOf("artifact" to sourceHash))
             }
-            AtomicFiles.privateDirectory(target.parent)
-            val oversized = TranslationGuard.scan(dex)
-            val temp = Files.createTempFile(target.parent, ".translate-", ".jar")
-            try {
-                Dex2jar.from(TranslationGuard.guard(dex, oversized)).reUseReg(true).topoLogicalSort().optimizeSynchronized().skipDebug().to(temp)
-                val bytes = reproducibleJar(HostAbiAdapter.adaptJar(Files.readAllBytes(temp)))
-                require(bytes.isNotEmpty()) { "DEX translation produced no output" }
-                Files.write(temp, bytes)
-                Files.move(temp, target, ATOMIC_MOVE, REPLACE_EXISTING)
-                writeOversized(oversizedFile, oversized)
-                return Translation(bytes, oversized, reused = false)
-            } finally {
-                Files.deleteIfExists(temp)
+            AtomicFiles.privateDirectory(targets.first().parent)
+            return convert(dexes).mapIndexed { index, converted ->
+                require(converted.jar.isNotEmpty()) { "DEX translation produced no output" }
+                val temp = Files.createTempFile(targets[index].parent, ".translate-", ".jar")
+                try {
+                    Files.write(temp, converted.jar)
+                    Files.move(temp, targets[index], ATOMIC_MOVE, REPLACE_EXISTING)
+                } finally {
+                    Files.deleteIfExists(temp)
+                }
+                writeOversized(oversizedFiles[index], converted.oversized)
+                Translation(converted.jar, converted.oversized, reused = false)
             }
         }
     }
@@ -258,20 +279,11 @@ object PluginBridge {
      * nondeterministic for some methods), so integrity never relies on
      * reproducibility: the source is verified on every load and a cached JAR is
      * reused only when it matches the digest recorded for this receipt. */
-    internal fun reproducibleJar(jar: ByteArray): ByteArray {
-        val entries = sortedMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(jar)).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                if (entry.isDirectory) continue
-                val body = zip.readNBytes(MAX_EXPANDED_BYTES.toInt() + 1)
-                require(body.size <= MAX_EXPANDED_BYTES) { "Translated class exceeds size limit" }
-                require(entries.put(entry.name, body) == null) { "Duplicate translated entry" }
-            }
-        }
-        val out = java.io.ByteArrayOutputStream(jar.size)
+    internal fun reproducibleJar(entries: Map<String, ByteArray>): ByteArray {
+        require(entries.values.all { it.size <= MAX_EXPANDED_BYTES }) { "Translated class exceeds size limit" }
+        val out = java.io.ByteArrayOutputStream()
         java.util.zip.ZipOutputStream(out).use { zip ->
-            for ((name, body) in entries) {
+            for ((name, body) in entries.toSortedMap()) {
                 zip.putNextEntry(java.util.zip.ZipEntry(name).apply { time = FIXED_ENTRY_TIME })
                 zip.write(body)
                 zip.closeEntry()
@@ -303,7 +315,7 @@ object PluginBridge {
 
     /** Publishes only host registry state; no plugin callback runs here.
      * Restores every registry if legacy mapping code throws.
-     * Lock order (ENG-06): `APIHolder.allProviders`, then `extractorApis`, then
+     * Lock order: `APIHolder.allProviders`, then `extractorApis`, then
      * the library's API-map lock (inside `addPluginMapping`/`removePluginMapping`);
      * the library never takes them the other way round. */
     @OptIn(com.lagradost.cloudstream3.InternalAPI::class)
@@ -364,7 +376,7 @@ object PluginBridge {
             try { descriptor.plugin.beforeUnload() } catch (failure: Throwable) {
                 DaemonLog.warn("plugin.beforeUnload_failed", mapOf("installation" to descriptor.installationId, "error" to failure.javaClass.simpleName))
             }
-            // Android callbacks the retired generation queued must not run its code later (RT-14).
+            // Android callbacks the retired generation queued must not run its code later.
             runCatching { android.os.Looper.removeCallbacksFrom(descriptor.plugin.javaClass.classLoader) }
             (descriptor.providers + descriptor.extractors).forEach { owners.remove(it) }
         }, "retire-${descriptor.installationId.take(8)}")
@@ -440,11 +452,7 @@ object PluginBridge {
         }
         val work = Files.createTempDirectory("cs-self-test")
         try {
-            val jars = dex.values.mapIndexed { index, bytes ->
-                val out = work.resolve("$index.jar")
-                Dex2jar.from(bytes).reUseReg(true).topoLogicalSort().optimizeSynchronized().skipDebug().to(out)
-                Files.readAllBytes(out)
-            }
+            val jars = convert(dex.values).map { it.jar }
             val loader = VerifiedClassLoader(jars, PluginBridge::class.java.classLoader, "self-test")
             val type = Class.forName(requireNotNull(pluginClass), false, loader)
             require(BasePlugin::class.java.isAssignableFrom(type)) { "Self-test class is not a plugin" }
@@ -474,7 +482,7 @@ object PluginBridge {
      * Runs a real Android-compiled Kotlin extension (`self-test/runtime.cs3`)
      * in a real worker on this runtime — sandboxed when available — through
      * the actual protocol: INIT, search → details → links, then shutdown
-     * (plan RT-17). Fully offline: the fixture fabricates its results.
+     *. Fully offline: the fixture fabricates its results.
      */
     private fun workerSelfTest(work: java.nio.file.Path): String {
         val bytes = requireNotNull(PluginBridge::class.java.getResourceAsStream("/self-test/runtime.cs3")) { "Missing runtime self-test extension" }.readBytes()
@@ -550,8 +558,9 @@ object ExtensionStorage {
         if (RepositoryService.normalizedHash(installationId) != installationId) return
         val dir = File(CloudDirs.extensionDataDir, installationId)
         android.content.FileSharedPreferences.evictUnder(dir)
-        dir.deleteRecursively()
+        // The extension wrote in both folders: a link it left there must not lead the deletion out of them.
+        SafeFiles.deleteTree(dir)
         // Worker home: its Context storage, translation cache and temp (ADR-0016).
-        File(CloudDirs.home, "workers/$installationId").deleteRecursively()
+        SafeFiles.deleteTree(File(CloudDirs.home, "workers/$installationId"))
     }
 }

@@ -30,5 +30,28 @@ object Log {
     }
 
     @JvmStatic
+    fun v(tag: String?, msg: String?, tr: Throwable?): Int = 0.also { println("VERBOSE: [$tag] $msg${reason(tr)}") }
+
+    @JvmStatic
+    fun d(tag: String?, msg: String?, tr: Throwable?): Int = 0.also { println("DEBUG:   [$tag] $msg${reason(tr)}") }
+
+    @JvmStatic
+    fun i(tag: String?, msg: String?, tr: Throwable?): Int = 0.also { println("INFO:    [$tag] $msg${reason(tr)}") }
+
+    @JvmStatic
+    fun w(tag: String?, msg: String?, tr: Throwable?): Int = 0.also { println("WARN:    [$tag] $msg${reason(tr)}") }
+
+    @JvmStatic
+    fun println(priority: Int, tag: String?, msg: String?): Int = 0.also { kotlin.io.println("LOG $priority:   [$tag] $msg") }
+
+    @JvmStatic
+    fun getStackTraceString(tr: Throwable?): String = tr?.stackTraceToString().orEmpty()
+
+    @JvmStatic
+    fun isLoggable(@Suppress("UNUSED_PARAMETER") tag: String?, level: Int): Boolean = level >= 4 // INFO, Android's default
+
+    private fun reason(tr: Throwable?): String = tr?.let { ": $it" }.orEmpty()
+
+    @JvmStatic
     fun wtf(tag: String, msg: String): Int = 0.also { System.err.println("FATAL:   [$tag] $msg") }
 }

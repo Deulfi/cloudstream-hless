@@ -46,7 +46,7 @@ dependencies {
     implementation(project(":library"))
     // `app` (the global nicehttp Requests client) is part of the public API surface
     implementation(libs.nicehttp)
-    // NewPipeExtractor is delegated to by the official YouTube provider; the
+    // NewPipeExtractor is delegated to by some extensions; the
     // daemon initializes it with its own OkHttp downloader (NewPipeBridge).
     implementation(libs.newpipeextractor)
     // Android DataStore exposes the stable mapper ABI to community extensions.
@@ -70,7 +70,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     // Libraries the Android app ships, which extensions link against without bundling them.
     implementation("com.google.code.gson:gson:2.14.0")
-    implementation("me.xdrop:fuzzywuzzy:1.4.0")
+    // The text matching among them (me.xdrop) is our own code: ADR 0034.
     implementation(libs.juniversalchardet)
     implementation(libs.kotlinx.collections.immutable)
 
@@ -194,7 +194,7 @@ tasks.jar {
 }
 
 /**
- * Software bill of materials for daemon.jar (plan T8.4): CycloneDX 1.5 JSON
+ * Software bill of materials for daemon.jar: CycloneDX 1.5 JSON
  * listing every resolved runtime dependency packed into the jar, with package
  * URL and SHA-256 of the exact artifact. `./gradlew :engine:sbom`.
  */

@@ -1,6 +1,5 @@
 package com.lagradost.macos
 
-import com.googlecode.d2j.dex.Dex2jar
 import com.lagradost.macos.models.ExtensionPreflightDto
 import com.lagradost.macos.models.PreflightMissingTypeDto
 import kotlinx.serialization.json.Json
@@ -137,29 +136,11 @@ internal object ExtensionPreflight {
             "Incomplete DEX set."
         }
 
-        val oversized = mutableListOf<TranslationGuard.Oversized>()
-        val jars = mutableListOf<ByteArray>()
-        for (dex in dexEntries.values) {
-            val guarded = TranslationGuard.scan(dex)
-            oversized.addAll(guarded)
-            val temp = Files.createTempFile("cs-preflight-", ".jar")
-            try {
-                Dex2jar.from(TranslationGuard.guard(dex, guarded))
-                    .reUseReg(true)
-                    .topoLogicalSort()
-                    .optimizeSynchronized()
-                    .skipDebug()
-                    .to(temp)
-                val translated = Files.readAllBytes(temp)
-                require(translated.isNotEmpty()) { "DEX translation produced no output." }
-                jars.add(HostAbiAdapter.adaptJar(translated))
-            } finally {
-                Files.deleteIfExists(temp)
-            }
-        }
+        val converted = PluginBridge.convert(dexEntries.values)
+        val oversized = converted.flatMap { it.oversized }
 
         return inspectTranslated(
-            jars = jars,
+            jars = converted.map { it.jar },
             manifest = manifest,
             sha256 = sha256,
             fileSizeBytes = source.size.toLong(),
@@ -231,13 +212,15 @@ internal object ExtensionPreflight {
                 isMember = item.type.contains('.'),
                 // Class names are the extension's own text; a few are enough to find the code.
                 referencedBy = item.referencedBy.take(8).map(::bounded),
+                filledIn = item.filledIn,
             )
         }
         val missingHostClassCount = missingDtos.count { !it.isMember }
         val missingHostMemberCount = missingDtos.count { it.isMember }
-        val missingStartupCount = missingDtos.count { it.role == "startup" }
-        val missingProviderCount = missingDtos.count { it.role == "provider" }
-        val missingOtherCount = missingDtos.count { it.role == "other" }
+        // What only draws does nothing on the Mac, wherever it is used.
+        val missingStartupCount = report.missing.count { it.mayFail && it.role == "startup" }
+        val missingProviderCount = report.missing.count { it.mayFail && it.role == "provider" }
+        val missingOtherCount = report.missing.count { !it.mayFail }
 
         val warnings = buildList {
             if (impossibleReason != null) add(impossibleReason)

@@ -3,7 +3,7 @@ package android.content
 import android.net.Uri
 
 /**
- * Android `android.content.Intent` as a plain value (A2). Extensions build
+ * Android `android.content.Intent` as a plain value. Extensions build
  * intents to open a browser or another app, usually from a settings button;
  * macOS never starts Android activities, so [Context.startActivity] only
  * records that it was asked to. Descriptors follow API 35.
@@ -57,6 +57,21 @@ open class Intent() {
     open fun getIntExtra(name: String?, defaultValue: Int): Int = extras[name] as? Int ?: defaultValue
     open fun getLongExtra(name: String?, defaultValue: Long): Long = extras[name] as? Long ?: defaultValue
     open fun getBooleanExtra(name: String?, defaultValue: Boolean): Boolean = extras[name] as? Boolean ?: defaultValue
+
+    open fun getExtras(): android.os.Bundle? = if (extras.isEmpty()) null else android.os.Bundle().also { bundle ->
+        extras.forEach { (name, value) ->
+            when (value) {
+                is Boolean -> bundle.putBoolean(name, value)
+                is Int -> bundle.putInt(name, value)
+                is Long -> bundle.putLong(name, value)
+                is Float -> bundle.putFloat(name, value)
+                is Double -> bundle.putDouble(name, value)
+                is java.io.Serializable -> bundle.putSerializable(name, value)
+            }
+        }
+    }
+    /** No app on the Mac takes Android intents. */
+    open fun resolveActivity(@Suppress("UNUSED_PARAMETER") pm: android.content.pm.PackageManager?): ComponentName? = null
 
     private fun put(name: String?, value: Any?): Intent = apply { if (name != null) extras[name] = value }
 

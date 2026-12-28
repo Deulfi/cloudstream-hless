@@ -10,23 +10,28 @@ import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
 
 /**
- * The Android/CloudStream API surface this engine provides (plan RT-05). Bump
+ * The Android/CloudStream API surface this engine provides. Bump
  * [VERSION] whenever host compatibility types are added or change, so stored
  * assessments are recognizably stale.
  */
 object RuntimeProfile {
-    const val VERSION = "cloudstream-macos-runtime-7"
+    const val VERSION = "cloudstream-macos-runtime-11"
 
-    // 2: android.os Handler/Looper/Message/SystemClock/Bundle and android.text.TextUtils (RT-14).
-    // 3: Android resources (RT-13), app types (Event, MainActivity, PluginManager, CommonActivity,
+    // 2: android.os Handler/Looper/Message/SystemClock/Bundle and android.text.TextUtils.
+    // 3: Android resources, app types (Event, MainActivity, PluginManager, CommonActivity,
     //    AniListApi, ActivityManager, ContextWrapper), the app's bundled libraries (Gson, fuzzywuzzy,
     //    juniversalchardet, kotlinx-collections-immutable); every unresolved reference is assessed.
     // 4: android.webkit types (inert WebView: configuration accepted, evaluateJavascript fails by name).
     // 5: Android's own org.json (AOSP) instead of JSON-java; Intent, Context.startActivity, Toast,
-    //    android.preference and androidx.preference PreferenceManager (A1, A2).
+    //    android.preference and androidx.preference PreferenceManager.
     // 6: android.content.DialogInterface and android.view.View with their listener interfaces (inert UI).
     // 7: android.graphics.Typeface, android.view.ViewGroup (+ LayoutParams), android.widget.TextView (inert UI),
     //    android.content.pm.PackageManager/PackageInfo and Context.getPackageManager (host package only) (#69).
+    // 8: android.os.Build.VERSION and VERSION_CODES.
+    // 9: android.util.JsonReader, JsonToken and MalformedJsonException.
+    // 10: every field of android.os.Build, android.app.UiModeManager, android.graphics.Color,
+    //     WebSettings.getDefaultUserAgent, WebView.onPause/onResume, Log with a message and its cause.
+    // 11: missing Android and AndroidX types and members are filled in at translation (StandIns).
 
     /** The JDK: always present, never assessed. */
     internal val PLATFORM_PACKAGES = listOf("java/", "javax/", "jdk/", "sun/")
@@ -37,7 +42,8 @@ object RuntimeProfile {
 
 /**
  * Static compatibility evidence for one translated extension: host types it
- * references that this engine does not provide. Evidence, not proof — JVM class
+ * references that this engine does not provide, including those translation
+ * filled in ([MissingHostType.filledIn]). Evidence, not proof — JVM class
  * loading is lazy, so a missing type in code that never runs (e.g. an Android
  * settings screen) is harmless, while one on a startup path is fatal.
  */
@@ -58,11 +64,25 @@ data class MissingHostType(
     val role: String,
     /** A few referencing extension classes. */
     val referencedBy: List<String>,
-)
+    /** How the engine filled it in ([StandIns]): [INERT] or [NAMED_ERROR]; null when it didn't, and using it fails as a missing class or member. */
+    val filledIn: String? = null,
+) {
+    /** Start-up or provider code uses it and fails when it does. */
+    val mayFail: Boolean get() = role != "other" && filledIn != INERT
+
+    companion object {
+        /** Only for the screen: it does nothing. */
+        const val INERT = "inert"
+        /** It does real work: calling it throws an error that names it. */
+        const val NAMED_ERROR = "named_error"
+    }
+}
 
 internal object CompatibilityAssessment {
     private const val MAX_CLASSES = 20_000
     private const val MAX_REPORTED = 64
+    /** What still fails is listed before what does nothing. */
+    private val FILLED_RANK = listOf(null, MissingHostType.NAMED_ERROR, MissingHostType.INERT)
     private val PROVIDER_BASES = setOf("com/lagradost/cloudstream3/MainAPI", "com/lagradost/cloudstream3/utils/ExtractorApi")
 
     /**
@@ -74,8 +94,11 @@ internal object CompatibilityAssessment {
         val defined = HashSet<String>()
         val supers = HashMap<String, String?>()
         val references = HashMap<String, MutableSet<String>>() // host type -> referencing classes
-        // Members of host types the extension calls or reads (A3): owner.name+descriptor -> referencing classes.
+        // Members of host types the extension calls or reads: owner.name+descriptor -> referencing classes.
         val members = HashMap<MemberRef, MutableSet<String>>()
+        // Types filled in at translation, and the missing members behind the methods of StandIns.CALLS.
+        val standIns = HashSet<String>()
+        val standInMembers = HashMap<String, String>()
         var scanned = 0
         for (jar in jars) {
             ZipInputStream(ByteArrayInputStream(jar)).use { zip ->
@@ -85,6 +108,10 @@ internal object CompatibilityAssessment {
                     require(++scanned <= MAX_CLASSES) { "Extension has too many classes to assess" }
                     val reader = ClassReader(zip.readBytes())
                     val owner = reader.className
+                    StandIns.filledBy(reader)?.let { filled ->
+                        if (owner == StandIns.CALLS) { standInMembers += filled; defined += owner } else standIns += owner
+                        continue
+                    }
                     defined += owner
                     supers[owner] = reader.superName
                     val recorder = object : Remapper(Opcodes.ASM9) {
@@ -120,21 +147,29 @@ internal object CompatibilityAssessment {
             else -> "other"
         }
         val rank = mapOf("startup" to 0, "provider" to 1, "other" to 2)
-        val missingTypes = references.filterKeys { it !in defined && !hostHas(it) }
+        val missingTypes = references.filterKeys { it in standIns || it !in defined && !hostHas(it) }
         val missingMembers = members.filterKeys { ref ->
             // Only members of types the host provides: a missing type is already reported above.
             ref.owner !in defined && ref.owner !in missingTypes && hostHas(ref.owner) &&
                 !hostMember(ref.owner, ref.name, ref.descriptor, ref.isField)
         }.entries.take(MAX_MEMBER_CHECKS).associate { (ref, referrers) -> ref.label to referrers }
-        val missing = (missingTypes + missingMembers)
-            .map { (type, referrers) -> MissingHostType(type, role(referrers), referrers.sorted().take(3)) }
-            .sortedWith(compareBy({ rank[it.role] }, { it.type }))
+        val filledMembers = HashMap<String, MutableSet<String>>()
+        members.forEach { (ref, referrers) ->
+            if (ref.owner == StandIns.CALLS) standInMembers[ref.name]?.let { filledMembers.getOrPut(it) { linkedSetOf() } += referrers }
+        }
+        fun filled(symbol: String) = if (StandIns.isScreen(symbol)) MissingHostType.INERT else MissingHostType.NAMED_ERROR
+        val missing = (missingTypes + missingMembers + filledMembers)
+            .map { (symbol, referrers) ->
+                MissingHostType(symbol, role(referrers), referrers.sorted().take(3),
+                    filled(symbol).takeIf { symbol in standIns || symbol in filledMembers })
+            }
+            .sortedWith(compareBy({ rank[it.role] }, { FILLED_RANK.indexOf(it.filledIn) }, { it.type }))
         return CapabilityReport(missing = missing.take(MAX_REPORTED), truncated = missing.size > MAX_REPORTED)
     }
 
     /**
      * Host types whose use from start-up or provider code means the extension
-     * cannot work on a Mac at all (X3). Said at install, before any of its
+     * cannot work on a Mac at all. Said at install, before any of its
      * code runs, instead of failing later with a missing-class error.
      */
     private val IMPOSSIBLE = listOf(

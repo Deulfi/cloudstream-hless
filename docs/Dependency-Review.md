@@ -1,7 +1,7 @@
 # Dependency review of the engine (plan B02)
 
 Reviewed 2 October 2026 against the inventory the build itself writes
-(`./gradlew :engine:sbom` → `engine/build/sbom/daemon.cdx.json`, 99
+(`./gradlew :engine:sbom` → `engine/build/sbom/daemon.cdx.json`, 97
 components, locked by `engine/gradle.lockfile`). Rerun with:
 
 ```
@@ -47,6 +47,11 @@ first full lookup of this set.
 | softprops/action-gh-release | 3.0.4 | 3.0.5 | Bug fixes; still pinned by commit |
 | gradle/actions/setup-gradle | 6.4.1 | 6.5.0 | The action's own vulnerable npm dependencies; still pinned by commit |
 
+25 December 2026: mpv 0.41.0 → 0.42.0, FFmpeg 9.0.3 → 9.1 and libplacebo
+7.360.1 → 7.387.0 (which mpv 0.42 needs), compared with the player test set
+([ADR-0028](adr/0028-player-base.md)). libcurl, which mpv 0.42 can use, is not
+linked.
+
 Left as they are, on purpose:
 
 - **Ktor 3.6.x:** adds server auth, sessions, OpenAPI, HTTP/3 with a native
@@ -77,21 +82,31 @@ Under the SEC-09 architectural audit, these advisories are triaged as
    client requests via `kotlinx.serialization.json`.
 2. Extension parsing runs in an isolated, sandboxed child worker process
    (`com.lagradost.macos.MainKt --worker`).
-3. Workers run under strict memory limits (`-Xmx256m`, `-Xss512k`) and call
+3. Workers run under strict memory limits (`-Xmx256m`, `-Xss8m`) and call
    deadlines (`timeoutMs`). Any recursion crash fails only that specific
    call and is quarantined without impacting the daemon or native UI.
 
 ## Licences
 
-The product is GPL-3.0. Of 99 components, 91 declare a permissive licence, 3
+The product is GPL-3.0. Of 97 components, 90 declare a permissive licence, 3
 a weak-copyleft one (Rhino: MPL-2.0; juniversalchardet: MPL-1.1 / GPL-3.0 /
 LGPL-3.0), and 3 are GPL-3.0 and compatible (the in-repository engine library,
-NewPipeExtractor, NiceHttp). Two need a person:
+NewPipeExtractor, NiceHttp).
 
-| Component | Finding |
-|---|---|
-| `me.xdrop:fuzzywuzzy:1.4.0` | Its POM says "GPL 2" without "or later". GPL-2.0-only is not compatible with GPL-3.0. The Android app ships the same library; whether upstream permits "or later" has to be confirmed from its sources, or the library replaced |
-| `com.github.TeamNewPipe:nanojson` (JitPack build) | Publishes no licence in its POM or jar. The upstream repository's licence has to be confirmed |
+The text-matching library that extensions expect, `me.xdrop:fuzzywuzzy`, is
+GPL-2.0 only, which isn't compatible with GPL-3.0. Since 26 December 2026 the
+engine has its own classes under those names instead, written without that
+library's source ([ADR 0034](adr/0034-own-text-matching.md)). Don't add the
+library back, not even for tests.
+
+`com.github.TeamNewPipe:nanojson` publishes no licence in its POM, but every
+source file carries an Apache-2.0 header, which is compatible.
+
+The app shows the licence and copyright lines of everything inside it under Help
+▸ Open Source Licenses, from `client/Resources/Licenses.txt`. A new library needs
+an entry there: `scripts/tests/test_licenses.py` compares the file with the pinned
+media sources and the engine's lockfile. The Java runtime brings its own texts in
+its `legal` folder.
 
 `org.json` (8 October 2026): NiceHttp's `org.json:json` (JSON-java,
 "Public Domain") is excluded from the engine. Extensions are compiled

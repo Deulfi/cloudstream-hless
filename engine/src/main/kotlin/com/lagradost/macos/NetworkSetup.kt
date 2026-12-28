@@ -117,7 +117,7 @@ object NetworkSetup {
     /**
      * One pool for both provider clients, with idle connections evicted
      * quickly: scrapers touch many hosts once, and each idle socket is a file
-     * descriptor the (sandboxed, bounded) worker keeps (Remediation 5.1).
+     * descriptor the (sandboxed, bounded) worker keeps.
      */
     internal val connectionPool = okhttp3.ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
     // hless: 32, not 5: here one process serves all extensions.

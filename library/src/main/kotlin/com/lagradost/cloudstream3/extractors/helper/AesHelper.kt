@@ -1,7 +1,6 @@
 package com.lagradost.cloudstream3.extractors.helper
 
 import com.fasterxml.jackson.annotation.JsonProperty
-import com.lagradost.cloudstream3.Prerelease
 import com.lagradost.cloudstream3.base64DecodeArray
 import com.lagradost.cloudstream3.base64Encode
 import com.lagradost.cloudstream3.utils.AppUtils
@@ -28,7 +27,7 @@ object AesHelper {
         padding: Boolean = true,
     ): String? {
         if (encrypt) {
-            // Upstream meaning (LIB-04): `data` is CryptoJS JSON; encrypt its
+            // Upstream meaning: `data` is CryptoJS JSON; encrypt its
             // `ct` with the key and IV derived from `pass` and `s`, and
             // return the ciphertext as base64.
             val parse = AppUtils.tryParseJson<AesData>(data) ?: return null

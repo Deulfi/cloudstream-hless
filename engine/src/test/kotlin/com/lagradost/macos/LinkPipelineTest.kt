@@ -13,7 +13,7 @@ import com.lagradost.macos.models.StreamLinkDto
 import kotlinx.coroutines.runBlocking
 import kotlin.test.*
 
-/** L1–L4: what an extension hands its link callbacks never aborts it. */
+/** What an extension hands its link callbacks never aborts it. */
 class LinkPipelineTest {
     @BeforeTest fun before() = ExtensionTestSupport.resetHome()
     @AfterTest fun after() = ExtensionTestSupport.resetHome()
@@ -27,7 +27,7 @@ class LinkPipelineTest {
     @Test fun `unusable links are skipped and every later link still arrives`() = runBlocking<Unit> {
         val emitted = mutableListOf<StreamLinkDto>()
         val response = ProviderExecutor.loadLinksStreaming(provider { callback, subtitles ->
-            callback(newExtractorLink("Torrentio", "Magnet", "magnet:?xt=urn:btih:abc", ExtractorLinkType.MAGNET))
+            callback(newExtractorLink("Torrents", "Magnet", "magnet:?xt=urn:btih:abc", ExtractorLinkType.MAGNET))
             callback(newExtractorLink("Host", "First", "https://cdn.invalid/one.mp4") {
                 headers = mapOf("Host" to "cdn.invalid", "Connection" to "keep-alive", "Referer" to "https://p.invalid/")
             })
@@ -45,7 +45,7 @@ class LinkPipelineTest {
         assertFalse(response.skipped.toString().contains("magnet:"), "skipped links never carry their URL")
     }
 
-    @Test fun `a file name with spaces and brackets is played, not skipped (PLAY-06)`() = runBlocking<Unit> {
+    @Test fun `a file name with spaces and brackets is played, not skipped`() = runBlocking<Unit> {
         val emitted = mutableListOf<StreamLinkDto>()
         val response = ProviderExecutor.loadLinksStreaming(provider { callback, subtitles ->
             callback(newExtractorLink("Host", "File", "https://files.invalid/[Group] Show - 01 (1080p).mkv"))
@@ -67,7 +67,7 @@ class LinkPipelineTest {
 
     @Test fun `a provider with only torrent sources says so instead of failing generically`() = runBlocking<Unit> {
         val response = ProviderExecutor.loadLinks(provider { callback, _ ->
-            callback(newExtractorLink("Torrentio", "1080p", "https://torrents.invalid/a.torrent", ExtractorLinkType.TORRENT))
+            callback(newExtractorLink("Torrents", "1080p", "https://torrents.invalid/a.torrent", ExtractorLinkType.TORRENT))
         }, "fixture")
         val failure = response.failures.single()
         assertEquals("unsupported_sources", failure.code)
@@ -77,7 +77,6 @@ class LinkPipelineTest {
         assertEquals("failure", response.outcome)
     }
 
-    @OptIn(com.lagradost.cloudstream3.Prerelease::class)
     @Test fun `clear key links carry hex keys and other DRM systems are skipped`() = runBlocking<Unit> {
         // W3C ClearKey JSON values: base64url without padding, as Android hands them to ExoPlayer.
         val kid = "nrQFDeRLSAKTLifXUIPiZg"

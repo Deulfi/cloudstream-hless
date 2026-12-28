@@ -34,7 +34,9 @@ def call(args, path, params=None, body=None, timeout=60):
     request = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode())
+            text = response.read().decode()
+            # A stream is one JSON event per line.
+            return [json.loads(line) for line in text.splitlines()] if path.endswith("/stream") else json.loads(text)
     except urllib.error.HTTPError as error:
         return {"__http": error.code}
     except Exception as error:  # timeouts, resets
@@ -126,9 +128,10 @@ def main():
     for provider in call(args, "/providers"):
         if not provider["enabled"] or (args.providers and provider["name"] not in args.providers):
             continue
-        results = call(args, "/search", {"q": args.title, "plugins": provider["providerId"]}, timeout=40)
-        if not isinstance(results, list):
+        events = call(args, "/search/stream", {"q": args.title, "plugins": provider["providerId"]}, timeout=40)
+        if not isinstance(events, list):
             continue
+        results = [r for event in events for r in event["results"]]
         exact = [r for r in results if norm(r["name"]) == norm(args.title)]
         if not exact:
             continue

@@ -19,7 +19,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Base64
 
 /**
- * Turns what an extension hands its `loadLinks` callbacks into IPC values (L1).
+ * Turns what an extension hands its `loadLinks` callbacks into IPC values.
  *
  * On Android the callbacks never throw back into the extension: a link the
  * player cannot use simply fails when chosen. Here every link is checked
@@ -72,7 +72,7 @@ internal class LinkIntake {
          * Stream URLs go through [URLSanitizer.sanitizeStream], not the general
          * sanitizer: CDN signatures frequently cover the whole query string, and
          * stripping ambiguous keys (`ref`, `crc`, `track`…) turns a valid link
-         * into a 403 (Player-Remediation-Plan A4).
+         * into a 403.
          */
         private fun convert(link: ExtractorLink, drm: ClearKeyDto?): StreamLinkDto = StreamLinkDto(
             url = link.url,
@@ -163,7 +163,6 @@ internal class LinkIntake {
          * fetched from a licence server needs a platform CDM: null.
          */
         // The host reads what any build of an extension may set; the opt-in guards extension authors.
-        @OptIn(com.lagradost.cloudstream3.Prerelease::class)
         internal fun clearKey(link: DrmExtractorLink): ClearKeyDto? {
             if (link.uuid != CLEARKEY_DRM_UUID || !link.licenseUrl.isNullOrBlank()) return null
             val key = link.key?.let(::keyHex) ?: return null

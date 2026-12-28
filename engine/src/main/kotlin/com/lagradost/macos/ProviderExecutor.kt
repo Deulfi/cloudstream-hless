@@ -74,34 +74,46 @@ object ProviderExecutor {
         PluginBridge.findProvider(idOrName)?.takeIf { DaemonState.isProviderEnabled(PluginBridge.providerId(it)) }
 
     /** Why [findProvider] returned nothing, as a sentence the client can show. */
-    fun unavailableReason(idOrName: String): String {
+    fun unavailableReason(idOrName: String): String = unavailable(idOrName).message
+
+    /** [unavailableReason] for a request that is refused with it, which the log then shows, with a code for the reason. */
+    fun refuseUnavailable(idOrName: String): String {
+        val why = unavailable(idOrName)
+        // An ID or a name from an old record, so bounded; never a title.
+        DaemonLog.info("provider.unavailable", mapOf("provider" to idOrName.trim().take(200), "reason" to why.code))
+        return why.message
+    }
+
+    private class Unavailable(val code: String, val message: String)
+
+    private fun unavailable(idOrName: String): Unavailable {
         val needle = idOrName.trim()
-        if (needle.isEmpty()) return "No provider was given for this title."
+        if (needle.isEmpty()) return Unavailable("not_given", "No provider was given for this title.")
         val loaded = PluginBridge.allProviders()
         if (loaded.count { it.name == needle } > 1) {
-            return "More than one installed provider is named “$needle”. Choose which one owns this title (Library ▸ Choose Provider…)."
+            return Unavailable("ambiguous", "More than one installed provider is named “$needle”. Choose which one owns this title (Library ▸ Choose Provider…).")
         }
         // An ID is `<installationId>:<name>`; a bare name comes from older or imported records.
         val installationId = needle.substringBefore(':', "").takeIf { it.length == 64 }
         val name = if (installationId != null) needle.substringAfter(':') else needle
         loaded.firstOrNull { PluginBridge.providerId(it) == needle || it.name == name }?.let {
-            return "The provider “${it.name}” is turned off. Turn it on in Settings ▸ Extensions."
+            return Unavailable("provider_off", "The provider “${it.name}” is turned off. Turn it on in Settings ▸ Extensions.")
         }
         val installations = DaemonState.snapshot().installations.values
         val owner = installations.firstOrNull { it.id == installationId }
             ?: installations.firstOrNull { name in it.providerNames }
-            ?: return "No installed extension provides “$name”. Install it from Settings ▸ Extensions."
+            ?: return Unavailable("not_installed", "No installed extension provides “$name”. Install it from Settings ▸ Extensions.")
         val extension = owner.metadata.name.ifBlank { owner.internalName }
         val manager = RepositoryService.installations
         return when {
-            owner.revokedReason != null -> "The extension “$extension” is disabled: ${owner.revokedReason}"
-            owner.quarantinedReason != null -> "The extension “$extension” was stopped: ${owner.quarantinedReason}"
-            !owner.enabled -> "The extension “$extension” is turned off. Turn it on in Settings ▸ Extensions."
-            name !in owner.providerNames && owner.providerNames.isNotEmpty() ->
-                "The extension “$extension” no longer provides “$name” (it now provides ${owner.providerNames.joinToString { "“$it”" }}). Choose another provider for this title."
-            manager.lastError(owner.id) != null -> "The extension “$extension” could not start: ${manager.lastError(owner.id)}"
-            manager.restoreState.phase == "restoring" -> "The extension “$extension” is still starting. Try again in a moment."
-            else -> "The extension “$extension” is installed but did not load “$name”. Retry it in Settings ▸ Extensions."
+            owner.revokedReason != null -> Unavailable("revoked", "The extension “$extension” is disabled: ${owner.revokedReason}")
+            owner.quarantinedReason != null -> Unavailable("quarantined", "The extension “$extension” was stopped: ${owner.quarantinedReason}")
+            !owner.enabled -> Unavailable("extension_off", "The extension “$extension” is turned off. Turn it on in Settings ▸ Extensions.")
+            name !in owner.providerNames && owner.providerNames.isNotEmpty() -> Unavailable("no_longer_provided",
+                "The extension “$extension” no longer provides “$name” (it now provides ${owner.providerNames.joinToString { "“$it”" }}). Choose another provider for this title.")
+            manager.lastError(owner.id) != null -> Unavailable("could_not_start", "The extension “$extension” could not start: ${manager.lastError(owner.id)}")
+            manager.restoreState.phase == "restoring" -> Unavailable("starting", "The extension “$extension” is still starting. Try again in a moment.")
+            else -> Unavailable("not_loaded", "The extension “$extension” is installed but did not load “$name”. Retry it in Settings ▸ Extensions.")
         }
     }
 
@@ -109,7 +121,7 @@ object ProviderExecutor {
     private val searchPermits = kotlinx.coroutines.sync.Semaphore(8)
 
     /**
-     * ENG-03, D5: of one fan-out's searches, at most this many run on a
+     * Of one fan-out's searches, at most this many run on a
      * worker that had to be started, so a search across many extensions
      * doesn't start a dozen worker JVMs (about 300 MB each) and push out the
      * ones in use.
@@ -119,8 +131,38 @@ object ProviderExecutor {
     /** One per fan-out (a search across providers); see [FAN_OUT_WORKER_STARTS]. */
     fun fanOutStarts() = kotlinx.coroutines.sync.Semaphore(FAN_OUT_WORKER_STARTS)
 
+    /** One fan-out's start slots, and how many of its searches took one. */
+    class FanOutStarts(val slots: kotlinx.coroutines.sync.Semaphore) {
+        val taken = java.util.concurrent.atomic.AtomicInteger()
+
+        /**
+         * Waits for a start slot for [handle]'s search, or for its worker to
+         * run or start on its own (an earlier search began it), which needs
+         * none. Returns whether a slot was taken.
+         */
+        internal suspend fun acquire(handle: com.lagradost.macos.worker.WorkerHandle): Boolean {
+            val pool = com.lagradost.macos.worker.WorkerPool
+            if (pool.isActive(handle)) return false
+            if (slots.tryAcquire()) { taken.incrementAndGet(); return true }
+            var acquired = false
+            try {
+                coroutineScope {
+                    val turn = launch { slots.acquire(); acquired = true }
+                    val active = launch { pool.awaitActive(handle); turn.cancel() }
+                    turn.join()
+                    active.cancel()
+                }
+            } catch (cancelled: Throwable) {
+                if (acquired) slots.release()
+                throw cancelled
+            }
+            if (acquired) taken.incrementAndGet()
+            return acquired
+        }
+    }
+
     /**
-     * ENG-03: the order a fan-out asks providers in, as indices into
+     * The order a fan-out asks providers in, as indices into
      * [providers]: those whose worker is running first, then the most
      * recently used. Ties keep their listed order.
      */
@@ -137,18 +179,33 @@ object ProviderExecutor {
     /**
      * Parallel search across [providers]. Each provider runs on Dispatchers.IO
      * with an individual [SEARCH_TIMEOUT_MS] barrier. Failures are contained:
-     * one broken provider never affects the others.
+     * one broken provider never affects the others. [onResult] gets each
+     * provider's outcome as it finishes, on any thread.
      */
-    suspend fun searchAll(query: String, providers: List<MainAPI>): List<SearchResultDto> =
+    suspend fun searchAll(query: String, providers: List<MainAPI>, onResult: (ProviderSearchResult) -> Unit = {}): List<SearchResultDto> =
         coroutineScope {
             val listed = usable(providers)
-            val starts = fanOutStarts()
-            // Asked in fan-out order (ENG-03); results keep the listed order.
-            val searches = arrayOfNulls<Deferred<ProviderSearchResult>>(listed.size)
-            for (index in fanOutOrder(listed)) {
-                searches[index] = async(Dispatchers.IO) { searchOne(listed[index], query, starts) }
+            val starts = FanOutStarts(fanOutStarts())
+            // Said before any of them runs, so that starting one never stops
+            // another whose turn in this search is still to come.
+            val expected = listed.map { (it as? RemoteProvider)?.handle?.expectCall() }
+            val begun = System.nanoTime()
+            var complete = false
+            try {
+                // Asked in fan-out order; results keep the listed order.
+                val searches = arrayOfNulls<Deferred<ProviderSearchResult>>(listed.size)
+                for (index in fanOutOrder(listed)) {
+                    searches[index] = async(Dispatchers.IO) {
+                        try { searchOne(listed[index], query, starts, expected = expected[index]).also(onResult) } finally { expected[index]?.close() }
+                    }
+                }
+                searches.map { it!!.await() }.flatMap { it.results }.also { complete = true }
+            } finally {
+                expected.forEach { it?.close() } // those a cancelled search never got to
+                // How many extensions a search had to start; a replaced one (typing) says so.
+                DaemonLog.info("search.finished", mapOf("extensions" to expected.count { it != null }, "started" to starts.taken.get(),
+                    "outcome" to if (complete) "complete" else "replaced", "ms" to (System.nanoTime() - begun) / 1_000_000))
             }
-            searches.map { it!!.await() }.flatMap { it.results }
         }
 
     /** Outcome of one provider's search for the streaming endpoint. */
@@ -168,26 +225,31 @@ object ProviderExecutor {
      *   or the same search is running (the extension test must measure the
      *   site, not this memory). Its answer is remembered as usual.
      */
-    suspend fun searchOne(provider: MainAPI, query: String, starts: kotlinx.coroutines.sync.Semaphore? = null,
-        fresh: Boolean = false): ProviderSearchResult {
+    internal suspend fun searchOne(provider: MainAPI, query: String, starts: FanOutStarts? = null,
+        fresh: Boolean = false, expected: AutoCloseable? = null): ProviderSearchResult {
         val key = searchCacheKey(provider, query)
-        if (fresh) return runSearch(provider, query, starts, key)
+        if (fresh) return runSearch(provider, query, starts, key, expected)
         cachedSearch(key)?.let { return it }
-        return joinSearchFlight(key) { runSearch(provider, query, starts, key) }
+        return joinSearchFlight(key) { runSearch(provider, query, starts, key, expected) }
     }
 
-    private suspend fun runSearch(provider: MainAPI, query: String, starts: kotlinx.coroutines.sync.Semaphore?,
-        key: String): ProviderSearchResult {
+    private suspend fun runSearch(provider: MainAPI, query: String, starts: FanOutStarts?,
+        key: String, expected: AutoCloseable?): ProviderSearchResult {
         val generation = cacheGeneration.get()
-        // ENG-03: a search whose worker must start first takes one of its
+        // A search whose worker must start first takes one of its
         // fan-out's start slots, for the whole search, before a search permit.
-        val start = starts?.takeIf { provider is RemoteProvider && !provider.handle.running }
-        start?.acquire()
+        val start = starts?.takeIf { provider is RemoteProvider && it.acquire(provider.handle) }
         try {
             searchPermits.acquire()
-            try { return executeSearch(provider, query).also { storeSearch(key, it, generation) } } finally { searchPermits.release() }
+            try {
+                return executeSearch(provider, query).also { storeSearch(key, it, generation) }
+            } finally {
+                // Answered: before the slots go on, so that the next start may take this worker's place.
+                expected?.close()
+                searchPermits.release()
+            }
         } finally {
-            start?.release()
+            start?.slots?.release()
         }
     }
 
@@ -199,17 +261,19 @@ object ProviderExecutor {
      * results at once instead of asking every site again. Only results that
      * came back are kept, never a failure or an empty answer, and an entry
      * lasts [SEARCH_CACHE_TTL_MS]. Keyed by provider and the query with case
-     * and spacing evened out.
+     * and spacing evened out. [AnswerCache] bounds the memory they take.
      */
     const val SEARCH_CACHE_TTL_MS = 10 * 60_000L
     private const val SEARCH_CACHE_MAX_ENTRIES = 400
 
     private data class CachedSearch(val result: ProviderSearchResult, val storedAt: Long)
 
-    private val searchCache = object : LinkedHashMap<String, CachedSearch>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedSearch>?): Boolean =
-            size > SEARCH_CACHE_MAX_ENTRIES
+    private val searchCache = AnswerCache<CachedSearch>(SEARCH_CACHE_MAX_ENTRIES) { cached ->
+        cached.result.results.sumOf { it.textLength() }
     }
+
+    /** Test seam: characters of text the search memory holds. */
+    internal val rememberedSearchText: Long get() = synchronized(searchCache) { searchCache.text }
 
     internal fun normalizedQuery(query: String): String =
         query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase(java.util.Locale.ROOT)
@@ -385,17 +449,15 @@ object ProviderExecutor {
      * Details cache (Android `APIRepository.load` parity): re-opening a title,
      * resuming from Continue Watching and background episode checks within
      * [DETAILS_CACHE_TTL_MS] reuse the last load instead of re-scraping.
-     * Keyed by provider + URL; failures are never cached.
+     * Keyed by provider + URL; failures are never cached, nor pages too long
+     * for [AnswerCache].
      */
     private const val DETAILS_CACHE_TTL_MS = 10 * 60_000L
     private const val DETAILS_CACHE_MAX_ENTRIES = 50
 
     private data class CachedDetails(val details: DetailsDto, val storedAt: Long)
 
-    private val detailsCache = object : LinkedHashMap<String, CachedDetails>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDetails>?): Boolean =
-            size > DETAILS_CACHE_MAX_ENTRIES
-    }
+    private val detailsCache = AnswerCache<CachedDetails>(DETAILS_CACHE_MAX_ENTRIES) { it.details.textLength() }
 
     /** Test/diagnostic clock seam. */
     internal var now: () -> Long = System::currentTimeMillis
@@ -428,13 +490,14 @@ object ProviderExecutor {
     private val cacheGeneration = java.util.concurrent.atomic.AtomicLong()
 
     /**
-     * Takes running searches and details loads whose key [matches] out of the
-     * join tables: callers already waiting keep their answer, but a new request
+     * Takes running searches, details loads and link resolutions whose key
+     * [matches] out of the join tables: callers already waiting keep their answer, but a new request
      * starts its own load on the extension as it is now.
      */
     private fun forgetFlights(matches: (String) -> Boolean) {
         synchronized(searchFlights) { searchFlights.keys.removeAll(matches) }
         synchronized(detailsFlights) { detailsFlights.keys.removeAll(matches) }
+        synchronized(linksFlights) { linksFlights.keys.removeAll(matches) }
     }
 
     /**
@@ -456,8 +519,8 @@ object ProviderExecutor {
         val prefix = "$providerId\u0000"
         cacheGeneration.incrementAndGet()
         forgetFlights { it.startsWith(prefix) }
-        synchronized(detailsCache) { detailsCache.keys.removeAll { it.startsWith(prefix) } }
-        synchronized(searchCache) { searchCache.keys.removeAll { it.startsWith(prefix) } }
+        synchronized(detailsCache) { detailsCache.removeAll { it.startsWith(prefix) } }
+        synchronized(searchCache) { searchCache.removeAll { it.startsWith(prefix) } }
         synchronized(linksCache) {
             linksCache.keys.removeAll { it.startsWith(prefix) }
             linksRevisions.keys.removeAll { it.startsWith(prefix) }
@@ -469,8 +532,8 @@ object ProviderExecutor {
         val prefix = "$installationId:"
         cacheGeneration.incrementAndGet()
         forgetFlights { it.startsWith(prefix) }
-        synchronized(detailsCache) { detailsCache.keys.removeAll { it.startsWith(prefix) } }
-        synchronized(searchCache) { searchCache.keys.removeAll { it.startsWith(prefix) } }
+        synchronized(detailsCache) { detailsCache.removeAll { it.startsWith(prefix) } }
+        synchronized(searchCache) { searchCache.removeAll { it.startsWith(prefix) } }
         synchronized(linksCache) {
             linksCache.keys.removeAll { it.startsWith(prefix) }
             linksRevisions.keys.removeAll { it.startsWith(prefix) }
@@ -491,7 +554,7 @@ object ProviderExecutor {
      * One load shared by identical requests in flight: opening a title while
      * the episode check or the background metadata fill is loading it waits
      * for that load instead of running the extension a second time. As with
-     * links (ENG-07), the load runs outside any one caller and the last
+     * links, the load runs outside any one caller and the last
      * caller to leave stops it. A refresh never joins: it must be a new load.
      */
     private class DetailsFlight {
@@ -560,7 +623,7 @@ object ProviderExecutor {
      * Links are sorted by quality (failover order) and sanitized (SEC-04).
      */
     /**
-     * Resolved-link cache (Player-Remediation-Plan A3). Re-opening an episode,
+     * Resolved-link cache. Re-opening an episode,
      * mirror retries, and the client's next-episode prefetch hit this instead
      * of re-running every extractor. The TTL stays short because CDN URLs are
      * frequently signed with a near expiry.
@@ -628,7 +691,7 @@ object ProviderExecutor {
         val intake = LinkIntake()
         val failures = mutableListOf<OperationFailureDto>()
         // Extractors of other extensions run in their workers; the loadExtractor
-        // fallback routes to them (RT-12) and reports their failures here.
+        // fallback routes to them and reports their failures here.
         val outer = currentCoroutineContext()[ExtractorRoute]
         val route = outer?.reportingTo(failures) ?: ExtractorRoute.within(budgetMs, failures = failures)
         try { safeProvider(null, "extract") {
@@ -666,7 +729,7 @@ object ProviderExecutor {
         loadLinksStreaming(provider, data, refresh = refresh, budgetMs = budgetMs, onLink = {}, onSubtitle = {})
 
     /**
-     * Progressive resolution (Player-Remediation-Plan A2): every link and
+     * Progressive resolution: every link and
      * subtitle is reported the moment its extractor produces it, so the
      * client can start playback long before the slowest extractor finishes.
      * The complete, quality-sorted response is still returned (and cached).
@@ -694,7 +757,7 @@ object ProviderExecutor {
     }
 
     /**
-     * One resolution shared by identical requests in flight (ENG-07): the
+     * One resolution shared by identical requests in flight: the
      * same provider, data and budget, without `refresh`. A request that
      * arrives while one runs joins it: it receives every link and subtitle
      * found so far, in order, then follows live, and gets the same complete
@@ -791,6 +854,7 @@ object ProviderExecutor {
 
         val failures = mutableListOf<OperationFailureDto>()
         var remote: LinksResponseDto? = null
+        var thrown = false
         try {
             safeProvider(provider, "loadLinks") {
                 val budget = minOf(OperationBudget.forHint(provider.loadLinksTimeoutMs), budgetMs?.coerceIn(1_000L, 45_000L) ?: Long.MAX_VALUE)
@@ -810,7 +874,7 @@ object ProviderExecutor {
                             val dto = synchronized(intake) { intake.subtitle(sub) }
                             if (dto != null && synchronized(subtitles) { subtitles.putIfAbsent(dto.url, dto) == null }) onSubtitle(dto)
                         }, callback = { link ->
-                            // Never throws: a link the Mac app cannot use is skipped, not raised into the extension (L1).
+                            // Never throws: a link the Mac app cannot use is skipped, not raised into the extension.
                             synchronized(intake) { intake.link(link) }?.let { dto ->
                                 synchronized(links) { links.add(dto) }
                                 onLink(dto)
@@ -819,7 +883,10 @@ object ProviderExecutor {
                     if (!success) throw ProviderNoDataException()
                 }
             }
-        } catch (failure: OperationException) { failures.add(failure.failure) }
+        } catch (failure: OperationException) {
+            failures.add(failure.failure)
+            thrown = true
+        }
         val finalLinks = remote?.links ?: synchronized(links) { links.sortedByDescending { it.quality } }
         val skipped = remote?.skipped ?: synchronized(intake) { intake.skipped.toList() }
         if (finalLinks.isEmpty() && failures.isEmpty()) {
@@ -829,6 +896,8 @@ object ProviderExecutor {
         if (failures.isEmpty()) Metrics.recordProviderSuccess(provider.name, System.currentTimeMillis() - start)
         else Metrics.recordProviderFailure(provider.name, failures.first().code)
         recordHealth(provider, OperationHealth.Stage.LINKS, failures, produced = finalLinks.isNotEmpty())
+        // A failure of the whole call has its own line already ([safeProvider]).
+        if (!thrown) logLinks(provider, finalLinks.size, failures, skipped, System.currentTimeMillis() - start)
         val response = LinksResponseDto(provider = provider.name, providerId = PluginBridge.providerId(provider),
             links = finalLinks, subtitles = remote?.subtitles ?: synchronized(subtitles) { subtitles.values.toList() },
             failures = failures, outcome = if (failures.isEmpty()) "success" else if (finalLinks.isEmpty()) "failure" else "partial",
@@ -836,6 +905,25 @@ object ProviderExecutor {
         storeLinks(provider, data, response, revision)
         return response
     }
+
+    /**
+     * A lookup that found no source, or lost some on the way, says so and why:
+     * the extension usually swallows the reason, so without this line such a
+     * failure left no trace. Names the provider, codes and counts, never the
+     * title, its data or a site.
+     */
+    private fun logLinks(provider: MainAPI, found: Int, failures: List<OperationFailureDto>,
+        skipped: List<com.lagradost.macos.models.SkippedLinkDto>, ms: Long) {
+        if (failures.isEmpty()) return
+        val fields = mapOf("provider" to PluginBridge.providerId(provider), "links" to found, "failures" to failures.size,
+            "codes" to failures.map { it.code }.distinct().take(MAX_LOGGED_REASONS).joinToString(","),
+            "causes" to failures.mapNotNull { it.redactedCause }.distinct().take(MAX_LOGGED_REASONS).joinToString(",").ifEmpty { null },
+            "skipped" to skipped.map { it.reason }.distinct().take(MAX_LOGGED_REASONS).joinToString(",").ifEmpty { null },
+            "ms" to ms).filterValues { it != null }
+        if (found == 0) DaemonLog.warn("provider.links_empty", fields) else DaemonLog.info("provider.links_partial", fields)
+    }
+
+    private const val MAX_LOGGED_REASONS = 6
 
     // -------------------------------------------------------------------------
     // Mapping: CloudStream object graph -> stable IPC DTOs
@@ -963,7 +1051,9 @@ object ProviderExecutor {
             PluginBridge.withLease(provider) { block() }
         } catch (thrown: Throwable) {
             val failure = OperationFailures.capture(provider, operation, thrown, (System.nanoTime() - start) / 1_000_000)
-            DaemonLog.warn("provider.operation_failed", mapOf("provider" to failure.failure.providerId,
+            if (OperationFailures.stoppedByQuitting(failure.failure)) DaemonLog.info("provider.stopped_at_shutdown", mapOf("provider" to failure.failure.providerId,
+                "stage" to failure.failure.stage))
+            else DaemonLog.warn("provider.operation_failed", mapOf("provider" to failure.failure.providerId,
                 "request" to failure.failure.requestId, "stage" to failure.failure.stage,
                 "code" to failure.failure.code, "cause" to failure.failure.redactedCause))
             throw failure

@@ -107,7 +107,7 @@ class SolveBridgeTest {
         assertEquals(null, SolveBridge.cookieHeaderFor("https://original.example:8443/path"))
     }
 
-    /** ENG-16: the app's solver gave up; the parked request ends now, not after 90 s, and is not offered again. */
+    /** The app's solver gave up; the parked request ends now, not after 90 s, and is not offered again. */
     @Test fun `a failed solve ends the parked request at once and leaves the list`() = runBlocking {
         val started = System.currentTimeMillis()
         val answer = async { SolveBridge.solveForWorker("https://gave-up.example/page") }
@@ -124,7 +124,7 @@ class SolveBridgeTest {
         assertFalse(SolveBridge.complete(task.taskId, null, "cf_clearance=late"), "a late clearance cannot revive it")
     }
 
-    @Test fun `a site whose challenge just failed is not parked again until its back-off ends (ENG-18)`() = runBlocking<Unit> {
+    @Test fun `a site whose challenge just failed is not parked again until its back-off ends`() = runBlocking<Unit> {
         val saved = SolveBridge.failedForMs
         try {
             SolveBridge.failedForMs = 400
@@ -156,6 +156,25 @@ class SolveBridgeTest {
         } finally {
             SolveBridge.failedForMs = saved
         }
+    }
+
+    @Test fun `a site whose check was passed is asked again at once`() {
+        val url = "https://passed.example/a"
+        fun failOnce() = assertTrue(SolveBridge.fail(SolveBridge.newTask(url).taskId))
+        failOnce()
+        assertTrue(SolveBridge.recentlyFailed(url))
+        assertTrue(SolveBridge.passedByPerson("https://passed.example/other"))
+        assertFalse(SolveBridge.recentlyFailed(url), "the person answered it")
+
+        // Two tasks for one site: the one that fails must not hold back what the other just earned.
+        val cleared = SolveBridge.newTask(url)
+        failOnce()
+        assertTrue(SolveBridge.recentlyFailed(url))
+        assertTrue(SolveBridge.complete(cleared.taskId, url, "cf_clearance=fixture"))
+        assertFalse(SolveBridge.recentlyFailed(url))
+
+        assertFalse(SolveBridge.passedByPerson("http://plain.example/"), "only an HTTPS site can have a check")
+        assertFalse(SolveBridge.passedByPerson("not a url"))
     }
 
     @Test fun `cancelled waits immediately release pending tasks`() = runBlocking {

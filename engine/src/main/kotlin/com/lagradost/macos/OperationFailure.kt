@@ -30,11 +30,13 @@ internal object OperationFailures {
         if (thrown is VirtualMachineError && thrown !is StackOverflowError) throw thrown
         val causes = generateSequence(thrown) { it.cause }.take(12).toList()
         val linkage = causes.filterIsInstance<LinkageError>().firstOrNull(::isHostLinkage)
+        val missingPart = causes.firstNotNullOfOrNull { it as? MissingPartException }
         val remote = causes.filterIsInstance<RemoteHttpException>().firstOrNull()
         val code = when {
             causes.any { it is RejectedMediaResourceException } -> "rejected_media_resource"
             linkage != null -> linkageCode(linkage)
-            causes.any { it is PluginBridge.UnsupportedExtensionException || it is NotImplementedError } -> "unsupported_capability"
+            missingPart != null -> "missing_host_member"
+            causes.any { it is PluginBridge.UnsupportedExtensionException || it is NotImplementedError || TranslationGuard.isUntranslated(it) } -> "unsupported_capability"
             thrown is TimeoutCancellationException || (thrown is WorkerFailure && thrown.kind == WorkerFailure.Kind.TIMEOUT) -> "timeout"
             thrown is WorkerFailure && thrown.kind == WorkerFailure.Kind.CRASHED ->
                 if (thrown.code == WorkerFailure.OUT_OF_MEMORY) "worker_out_of_memory" else "worker_terminated"
@@ -51,7 +53,11 @@ internal object OperationFailures {
             operation == "init" -> "initialization"
             else -> operation
         }
-        val message = when (code) {
+        // An extension may catch the failure of a part that was not converted; it then just finds nothing.
+        val partMissing = causes.any(TranslationGuard::isUntranslated) ||
+            (code == "provider_no_data" && operation in setOf("load", "loadLinks") &&
+                PluginBridge.partsTooLarge(provider?.let(PluginBridge::ownerOf)?.unsupportedFeatures.orEmpty()).isNotEmpty())
+        val message = if (partMissing) PART_MISSING_MESSAGE else when (code) {
             "rejected_media_resource" -> "The provider returned an unsupported or invalid media resource."
             "missing_host_class" -> "This extension needs part of Android or the CloudStream app that the Mac version does not provide."
             "missing_host_member" -> "This extension calls a function the Mac version of CloudStream does not provide."
@@ -73,11 +79,7 @@ internal object OperationFailures {
             "worker_storage_error" -> "The extension's files on this Mac were missing or could not be read. Try again."
             else -> "The extension failed during $stage."
         }
-        // Linkage messages can contain URLs or user data. Extract only the
-        // class/member token that identifies a missing ABI, then bound it.
-        val symbol = linkage?.message?.let {
-            Regex("[A-Za-z_$][A-Za-z0-9_$]*(?:[./][A-Za-z_$][A-Za-z0-9_$-]*)+").find(it)?.value?.take(240)
-        }
+        val symbol = linkage?.let(::missingSymbol) ?: missingPart?.part?.take(240)
         val providerId = provider?.let(PluginBridge::providerId)
         return OperationException(OperationFailureDto(code, stage, UUID.randomUUID().toString(), message,
             retryable = code in RETRYABLE || remote?.status?.let { it == 429 || it >= 500 } == true,
@@ -108,9 +110,11 @@ internal object OperationFailures {
     }
 
     private const val MAX_DETAIL_CHARS = 300
+    private const val PART_MISSING_MESSAGE =
+        "Part of this extension is too large to convert for the Mac, so it can't do everything it does on Android. Try another provider."
 
     /**
-     * ENG-13: what a TLS failure was, for logs and diagnostics, never the
+     * What a TLS failure was, for logs and diagnostics, never the
      * host: the classes from the TLS exception down its causes, the alert the
      * server sent ("Received fatal alert: handshake_failure"), and the kind
      * of failure when JSSE's message names one (as [ExtensionErrors] reads it
@@ -160,7 +164,7 @@ internal object OperationFailures {
     }
 
     /**
-     * ENG-05: a call during which the site's name didn't resolve reports a
+     * A call during which the site's name didn't resolve reports a
      * DNS failure, whatever the extension made of it (an extension that
      * catches the error returns no data). An HTTP answer, a timeout or an
      * incompatible extension keeps its own code; the cause stays for
@@ -172,6 +176,11 @@ internal object OperationFailures {
 
     private val UNRESOLVED_OVERRIDES = setOf("provider_no_data", "provider_failure", "network_failure")
     private const val DNS_FAILURE_MESSAGE = "The provider's site address couldn't be found. The site may be down, or blocked by your DNS; try another DNS server in Settings ▸ Network, or a VPN."
+
+    /** The engine was quitting and stopped the extension itself: that says nothing about the provider. */
+    fun stoppedByQuitting(failure: OperationFailureDto): Boolean =
+        // The code first: only the control plane sees it, and a worker has no pool to ask.
+        failure.code == "worker_terminated" && com.lagradost.macos.worker.WorkerPool.isShuttingDown
 
     fun status(failure: OperationFailureDto): Int = when (failure.code) {
         in INCOMPATIBLE, "unsupported_capability", "rejected_media_resource", "unsupported_sources" -> 422
@@ -195,6 +204,29 @@ internal object OperationFailures {
     private fun isHostLinkage(error: LinkageError): Boolean =
         error !is ExceptionInInitializerError &&
             !(error is NoClassDefFoundError && error.message?.startsWith("Could not initialize class") == true)
+
+    /**
+     * The class or member a linkage error says is missing. The messages can
+     * hold URLs or user data, so only the identifier leaves here, bounded.
+     * Java names a missing field alone ("BOARD"), so the code that read it is
+     * added, and a missing method after its return type
+     * ("'java.lang.String a.B.c(int)'"), so the name before the bracket counts.
+     */
+    internal fun missingSymbol(error: LinkageError): String? {
+        val message = error.message ?: return null
+        val symbol = when {
+            error is NoSuchFieldError && FIELD_NAME.matches(message) -> "field $message" + error.stackTrace.firstOrNull()
+                ?.let { "${it.className}.${it.methodName}" }?.takeIf(READER_NAME::matches)?.let { " read in $it" }.orEmpty()
+            error is NoSuchMethodError -> CALLED_METHOD.find(message)?.groupValues?.get(1)
+            else -> null
+        }
+        return (symbol ?: QUALIFIED_NAME.find(message)?.value)?.take(240)
+    }
+
+    private val FIELD_NAME = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+    private val READER_NAME = Regex("[A-Za-z0-9_$.<>-]+")
+    private val CALLED_METHOD = Regex("""([A-Za-z_$][A-Za-z0-9_$]*(?:[./][A-Za-z_$][A-Za-z0-9_$-]*)*\.(?:<init>|[A-Za-z_$][A-Za-z0-9_$-]*))\(""")
+    private val QUALIFIED_NAME = Regex("[A-Za-z_$][A-Za-z0-9_$]*(?:[./][A-Za-z_$][A-Za-z0-9_$-]*)+")
 
     internal fun linkageCode(error: LinkageError): String = when (error) {
         is NoClassDefFoundError -> "missing_host_class"
